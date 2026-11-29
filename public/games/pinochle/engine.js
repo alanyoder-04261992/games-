@@ -288,7 +288,8 @@ export function check(state, seat, action) {
     if (!Number.isInteger(b) || b < from || b > to || (b - state.options.minBid) % BID_STEP) return `Bid ${from} or more, in ${BID_STEP}s`;
     return null;
   }
-  const key = (a) => `${a.type}|${a.amount ?? ''}|${a.card ?? ''}|${a.suit ?? ''}`;
+  // JSON keeps types apart: a suit sent as ['S'] or a card as ['AS'] is not a legal move
+  const key = (a) => JSON.stringify([a.type, a.amount ?? null, a.card ?? null, a.suit ?? null]);
   return legal(state, seat).some((a) => key(a) === key(action)) ? null : 'That move is not allowed';
 }
 

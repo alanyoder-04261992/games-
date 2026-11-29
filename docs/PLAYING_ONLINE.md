@@ -60,8 +60,10 @@ internet.
   **Rejoin table**. Went to the home screen and the app started over? It goes straight back
   to the table by itself (within 10 minutes, unless you left the table on purpose); the host's
   app does the same and reopens the table.
-- Came back on **another browser or phone**? Join with the **same name** and you get your
-  seat back instead of watching.
+- Came back on **another browser or phone**? Join with the **same name**: the host sees
+  "Sara is back on a new device?" with a **Give Sara their seat** button, and one tap puts you
+  back in your seat with your score and cards. (A name alone isn't proof, so the host checks:
+  otherwise anyone at the table could type your name and see your hand.)
 - **Late arrivals** can join mid-game. They watch, and the host sees a bar
   "Sara is watching · **Give a seat**": tap it and pick **Seat a player…** next to a
   computer player, or next to someone who went offline.

@@ -173,6 +173,11 @@ export function legal(s, seat) {
 export function check(s, seat, a) {
   if (!actors(s).includes(seat)) return 'It is not your turn';
   if (a?.type !== 'take') return 'Unknown move';
+  // whole numbers only: a color like 'length' or a rack like '1' (text) must not slip through
+  const whole = (v, lo, hi) => Number.isInteger(v) && v >= lo && v < hi;
+  if (!whole(a.color, 0, COLORS.length)) return 'There are no bundles of that color there';
+  if (a.src !== YARD && !whole(a.src, 0, s.pallets.length)) return 'There are no bundles of that color there';
+  if (a.rack !== -1 && !whole(a.rack, 0, SIZE)) return 'Pick one of your racks';
   const from = a.src === YARD ? null : s.pallets[a.src];
   const have = a.src === YARD ? s.yard[a.color] : from ? from.filter((x) => x === a.color).length : 0;
   if (!have) return 'There are no bundles of that color there';

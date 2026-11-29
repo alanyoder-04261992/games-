@@ -1242,6 +1242,7 @@ function showLobby() {
                   'label.gc-watcher',
                   avatar(w.name, w.hue, { size: 'sm' }),
                   h('span', `${w.name} is watching`),
+                  w.returning ? h('button.btn.chip.gold', { type: 'button', onclick: (e) => (e.preventDefault(), room.giveSeat(w.id)) }, `Give ${w.name} their seat`) : null,
                   h(
                     'select.gc-input.small',
                     { onchange: (e) => e.target.value !== '' && room.setSeat(Number(e.target.value), 'human', w.id) },
@@ -1619,7 +1620,10 @@ function watchersBar(stage, client) {
     const waiting = lobby?.started ? lobby.players.filter((p) => p.seat == null && p.connected && !p.isHost) : [];
     const host = lobby?.players.find((p) => p.isHost);
     let text = '';
-    if (client.isHost && waiting.length) text = `${waiting.map((p) => p.name).join(', ')} ${waiting.length === 1 ? 'is' : 'are'} watching`;
+    // someone named like a player who is away: probably them on a new device (core/room.js #hello)
+    const back = client.isHost ? waiting.find((p) => p.returning) : null;
+    if (back) text = `${back.name} is back on a new device?`;
+    else if (client.isHost && waiting.length) text = `${waiting.map((p) => p.name).join(', ')} ${waiting.length === 1 ? 'is' : 'are'} watching`;
     else if (!client.isHost && waiting.some((p) => p.id === client.playerId)) text = `You’re watching. ${host?.name || 'The host'} can give you a seat.`;
     if (text && text === closed) text = '';
     if (text === shown) return;
@@ -1628,7 +1632,11 @@ function watchersBar(stage, client) {
     if (!text) return;
     bar.replaceChildren(
       h('span', text),
-      client.isHost ? h('button.btn.gold.chip', { type: 'button', onclick: () => settingsSheet() }, 'Give a seat') : null,
+      back
+        ? h('button.btn.gold.chip', { type: 'button', onclick: () => client.room.giveSeat(back.id) }, `Give ${back.name} their seat`)
+        : client.isHost
+          ? h('button.btn.gold.chip', { type: 'button', onclick: () => settingsSheet() }, 'Give a seat')
+          : null,
       h('button.gc-watch-x', { type: 'button', 'aria-label': 'Close', onclick: () => ((closed = text), (shown = ''), (bar.hidden = true)) }, '×'),
     );
   };
