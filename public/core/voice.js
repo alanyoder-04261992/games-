@@ -279,15 +279,32 @@ export class Voice extends Emitter {
         call.close();
         return;
       }
-      const roster = this.client.lobby?.players || [];
-      const from = roster.find((p) => p.voice?.peerId === call.peer);
-      if (this.calls.has(call.peer)) this.#hangUp(call.peer);
-      const myMic = this.state === 'on' && !!this.stream;
-      // a listener answers without a microphone and just receives
-      if (myMic) call.answer(this.stream);
-      else call.answer();
-      this.#track(call, from?.id || call.metadata?.playerId || null, `${+myMic}1`);
+      // Only answer someone at this table who is in voice chat, as the host lists them. Anyone
+      // else who knows the table's address (an outsider, someone removed) is turned away, and
+      // who is talking comes from that list, never from what the caller says about itself.
+      const listed = () => (this.client.lobby?.players || []).find((p) => p.voice?.on && p.voice.peerId === call.peer && p.connected && p.id !== this.client.playerId);
+      if (listed()) return this.#answer(call, listed());
+      // the call can beat the host's news that this player turned voice on: wait a moment
+      let off = null;
+      const t = setTimeout(() => (off?.(), call.close()), 4000);
+      off = this.client.on('lobby', () => {
+        const from = listed();
+        if (!from) return;
+        clearTimeout(t);
+        off();
+        if (this.hearing) this.#answer(call, from);
+        else call.close();
+      });
     });
+  }
+
+  #answer(call, from) {
+    if (this.calls.has(call.peer)) this.#hangUp(call.peer);
+    const myMic = this.state === 'on' && !!this.stream;
+    // a listener answers without a microphone and just receives
+    if (myMic) call.answer(this.stream);
+    else call.answer();
+    this.#track(call, from.id, `${+myMic}1`);
   }
 
   #track(call, playerId, shape) {

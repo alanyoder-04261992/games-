@@ -26,6 +26,7 @@ function apply(prev, seat, move) {
   s.results = sanitizeResults(move.results);
   return s;
 }
+const GAP = /^(\+?[\d:.]{1,12}|—|racing|\+\d{1,2} laps?)$/;
 const num = (v) => (Number.isFinite(Number(v)) && v !== null ? Number(v) : null);
 function sanitizeResults(r = {}) {
   const rows = Array.isArray(r.rows) ? r.rows.slice(0, 12) : [];
@@ -38,7 +39,8 @@ function sanitizeResults(r = {}) {
       name: String(x.name || 'Driver').slice(0, 20),
       car: String(x.car || '').slice(0, 20),
       color: /^#[0-9a-f]{6}$/i.test(x.color) ? x.color : '#888888',
-      gap: String(x.gap || '').slice(0, 16),
+      // a finishing time, a gap to the winner, laps down or 'racing' (see play.html results)
+      gap: GAP.test(String(x.gap || '')) ? String(x.gap) : '',
       best: num(x.best),
     })),
   };
@@ -55,7 +57,7 @@ const tile = `<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg" role
 
 export default {
   id: 'rally',
-  version: '2.6', // shown on the home tile; bump it whenever you improve the game
+  version: '2.7', // shown on the home tile; bump it whenever you improve the game
   name: 'Ridgeline Rally',
   tagline: 'Country-road racing over hills, farms and lakeshores. Race your friends or the computer.',
   description:
@@ -85,6 +87,7 @@ export default {
   ],
   botLevels: { easy: 'Easy', normal: 'Normal', hard: 'Hard' },
   engine,
+  hostOnly: ['finish'], // only the host's device calls the results (core/room.js)
   bot: { choose: (view, legalMoves) => legalMoves[0] },
   pace: () => 1000,
   styles: [new URL('./rally.css', import.meta.url).href],

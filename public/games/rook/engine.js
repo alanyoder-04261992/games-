@@ -221,7 +221,8 @@ export function check(state, seat, action) {
     if (cards.some((c) => !state.hands[seat].includes(c))) return 'Card not in hand';
     return null;
   }
-  const key = (a) => `${a.type}|${a.amount ?? ''}|${a.card ?? ''}|${a.trump ?? ''}`;
+  // JSON keeps types apart: a bid of '800' (text) or a card sent as ['AS'] is not a legal move
+  const key = (a) => JSON.stringify([a.type, a.amount ?? null, a.card ?? null, a.trump ?? null]);
   return legal(state, seat).some((a) => key(a) === key(action)) ? null : 'That move is not allowed';
 }
 

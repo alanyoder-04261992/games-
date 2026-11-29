@@ -204,7 +204,8 @@ export function legalPlays(hand, trick, trump) {
   return follow.length ? follow : [...hand];
 }
 
-const actionKey = (a) => `${a.type}|${a.card ?? ''}|${a.suit ?? ''}|${a.alone ? 1 : 0}`;
+// JSON keeps types apart: a card sent as ['AS'] is not the legal move 'AS'
+const actionKey = (a) => JSON.stringify([a.type, a.card ?? null, a.suit ?? null, a.alone ? 1 : 0]);
 export function check(state, seat, action) {
   if (!action || typeof action !== 'object') return 'Bad action';
   if (!actors(state).includes(seat)) return 'Not your turn';

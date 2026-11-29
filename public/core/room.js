@@ -11,6 +11,7 @@
 import { Emitter, roomCode, cleanCode, store, uid } from './util.js';
 
 const PEER_PREFIX = 'gamecenter-v1-';
+const MAX_PLAYERS = 40; // people at one table, watchers included (one bad guest can't fill memory)
 // The next game with the same people (see HostRoom.pickNext): how long the host has to pick
 // one, and how long each guest has to answer the invite to it.
 export const PICK_MS = 10 * 60e3;
@@ -87,6 +88,7 @@ function loadPeer() {
 // Host
 // =====================================================================
 export class HostRoom extends Emitter {
+  #connIds = new WeakMap(); // guest connection -> player id
   constructor({ game, profile, online = false, nearby = false, options = {}, settings = {}, saved = null, code = null }) {
     super();
     this.game = game;
@@ -234,11 +236,16 @@ export class HostRoom extends Emitter {
   }
 
   #accept(conn) {
-    let playerId = null;
     conn.on('data', (msg) => {
       if (!msg || typeof msg !== 'object') return;
+      // which player this connection is (giveSeat can move it onto another player)
+      let playerId = this.#connIds.get(conn) || null;
       if (msg.t === 'hello') {
-        playerId = this.#hello(conn, msg);
+        // once per connection: a second hello would add another player (and take another seat)
+        if (!playerId) {
+          playerId = this.#hello(conn, msg);
+          if (playerId) this.#connIds.set(conn, playerId);
+        }
         return;
       }
       if (!playerId) return;
@@ -260,6 +267,7 @@ export class HostRoom extends Emitter {
       this.handle(playerId, msg);
     });
     conn.on('close', () => {
+      const playerId = this.#connIds.get(conn);
       const p = playerId && this.players.get(playerId);
       if (p && p.link === conn) this.#drop(p);
     });
@@ -273,21 +281,20 @@ export class HostRoom extends Emitter {
       setTimeout(() => conn.close(), 300);
       return null;
     }
+    // Not recognised but named like someone whose seat is waiting (another browser, a
+    // home-screen app restarted with its own storage, a new phone): probably the same person
+    // coming back, but a name proves nothing (anyone at the table could type it and see that
+    // player's hand). So they watch, and the host gets a "Give seat" button (#returningFor).
+    // A device coming back with its own token, the usual case, still gets its seat at once.
     if (!p) {
-      // Not recognised (another browser, a home-screen app restarted with its own storage, a
-      // new phone): someone with the same name whose seat is waiting for them is surely the
-      // same person coming back, so they get their seat and score instead of watching.
-      const name = String(msg.name || '').trim().toLowerCase();
-      // (A phone checks in every 4 s, so one silent for 8 s is gone even if we haven't
-      // noticed yet: someone who comes straight back still gets their seat.)
-      const gone = (x) => !x.connected || Date.now() - (x.lastSeen || 0) > 8000;
-      p = name
-        ? [...this.players.values()].find((x) => !x.isHost && !x.device && !x.kicked && gone(x) && String(x.name || '').trim().toLowerCase() === name && this.deviceSeats(x.id).length)
-        : null;
-      if (p) p.token = msg.token || uid(16);
-    }
-    if (!p) {
-      p = { id: uid(8), token: msg.token || uid(16), autopilot: false };
+      if (this.players.size >= MAX_PLAYERS) {
+        conn.send({ t: 'closed', reason: 'full' });
+        setTimeout(() => conn.close(), 300);
+        return null;
+      }
+      // never reuse a token someone else holds: the host picks a fresh one
+      const token = typeof msg.token === 'string' && /^[A-Za-z0-9_-]{8,40}$/.test(msg.token) ? msg.token : uid(16);
+      p = { id: uid(8), token, autopilot: false };
       this.players.set(p.id, p);
     }
     if (p.link && p.link !== conn) {
@@ -315,6 +322,7 @@ export class HostRoom extends Emitter {
       if (seat != null) this.seats[seat] = { kind: 'human', playerId: p.id };
     }
     this.#system(`${p.name} ${this.seatOf(p.id) != null ? 'joined' : p.invited || this.picking ? 'is back' : 'is watching'}`);
+    if (this.#returningFor(p)) this.#system(`If this is the same ${p.name} on a new device, the host can tap “Give seat”`);
     this.#broadcastLobby();
     // back while the host picks the next game, or before answering the invite to it
     if (this.picking) this.#send(p, { t: 'picking', host: this.players.get('host').name, until: this.picking });
@@ -512,6 +520,8 @@ export class HostRoom extends Emitter {
           voice: p.voice || null,
           hostMuted: !!p.hostMuted,
           invited: p.invited || null, // asked to the next game, not answered yet (until when)
+          // named like a seated player who is away: the host can give them that seat (giveSeat)
+          returning: this.#returningFor(p),
         })),
       started: this.started,
       picking: this.picking || null, // the host is choosing the next game (until when)
@@ -590,6 +600,58 @@ export class HostRoom extends Emitter {
     this.#broadcastLobby();
   }
 
+  // The seat of a seated player who is away, or null. (A phone checks in every 4 s, so one
+  // silent for 8 s is gone even if its connection hasn't closed yet.)
+  #awaySeat(playerId) {
+    const x = this.players.get(playerId);
+    if (!x || x.kicked || x.device || x.isHost) return null;
+    if (this.#online(x) && Date.now() - (x.lastSeen || 0) <= 8000) return null;
+    return this.seatOf(playerId);
+  }
+
+  // For someone watching: the id of a seated player who is away and has the same name, whose
+  // seat the host may give them (lobby.returning), or null.
+  #returningFor(p) {
+    if (!p || p.isHost || p.device || p.kicked || !p.connected || this.seatOf(p.id) != null) return null;
+    const name = String(p.name || '').trim().toLowerCase();
+    if (!name) return null;
+    const x = [...this.players.values()].find((x) => x !== p && String(x.name || '').trim().toLowerCase() === name && this.#awaySeat(x.id) != null);
+    return x?.id || null;
+  }
+
+  // The host confirms that a newcomer is the same person as a player who is away (see
+  // #hello): they take over that player, with their seat, score and hand.
+  giveSeat(newId) {
+    const p = this.players.get(newId);
+    const oldId = this.#returningFor(p);
+    const old = oldId && this.players.get(oldId);
+    if (!old) return false;
+    // the old device may still hold a connection that hasn't closed: it is replaced
+    if (old.link && old.link !== p.link) {
+      try {
+        old.link.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    const mine = this.seatOf(newId);
+    if (mine != null) this.seats[mine] = this.started ? this.#newBot(mine) : { kind: 'open' };
+    // the old player record keeps its id (seats, companions and saves point at it); it gets
+    // the newcomer's connection and token, and the newcomer's own record goes
+    Object.assign(old, { token: p.token, link: p.link, connected: true, lastSeen: Date.now(), name: p.name, hue: p.hue, voice: null });
+    this.players.delete(newId);
+    this.rematchVotes.delete(newId);
+    if (old.link) this.#connIds.set(old.link, oldId);
+    this.#send(old, { t: 'welcome', playerId: oldId, token: old.token, gameId: this.game.id, code: this.code });
+    this.#system(`${old.name} is back in ${this.game.seatLabels?.[this.seatOf(oldId)] || `seat ${this.seatOf(oldId) + 1}`}`);
+    this.#seatWatchers();
+    this.#broadcastLobby();
+    if (this.started) this.#sendState(old, this.lastEvent);
+    this.#persist();
+    this.schedule();
+    return true;
+  }
+
   kick(playerId) {
     const p = this.players.get(playerId);
     if (!p || p.isHost) return;
@@ -666,7 +728,12 @@ export class HostRoom extends Emitter {
         const seat = mine.includes(msg.seat) ? msg.seat : this.#focus(p);
         if (seat == null || !this.started) return;
         if (this.claim != null) return; // the round is being played out automatically
-        const err = this.game.engine.check
+        // moves only the host's device may make (game.hostOnly, e.g. calling the results of
+        // a real-time race): a guest's copy is refused, whatever seat it names
+        const hostOnly = Array.isArray(this.game.hostOnly) && this.game.hostOnly.includes(msg.action?.type) && !p.isHost;
+        const err = hostOnly
+          ? 'Only the host can do that'
+          : this.game.engine.check
           ? this.game.engine.check(this.state, seat, msg.action)
           : this.game.engine.legal(this.state, seat).length
             ? null
@@ -690,7 +757,12 @@ export class HostRoom extends Emitter {
       }
       case 'voice':
         // someone joined, left or muted themselves in voice chat (see core/voice.js)
-        p.voice = msg.on && msg.peerId ? { on: true, peerId: String(msg.peerId).slice(0, 80), muted: !!msg.muted, mic: msg.mic !== false } : null;
+        // A guest's voice address is the one its connection comes from, never what it claims:
+        // otherwise a guest could pass off another player's address as theirs.
+        {
+          const peerId = p.isHost ? msg.peerId : p.link?.peer;
+          p.voice = msg.on && peerId ? { on: true, peerId: String(peerId).slice(0, 80), muted: !!msg.muted, mic: msg.mic !== false } : null;
+        }
         this.#broadcastLobby();
         break;
       case 'voice-force': {
@@ -762,7 +834,11 @@ export class HostRoom extends Emitter {
   applyAction(seat, action) {
     const prev = this.state;
     try {
-      this.state = this.game.engine.apply(this.state, seat, action);
+      const next = this.game.engine.apply(this.state, seat, action);
+      // a state that can't be copied (a function smuggled in through a bad move) would break
+      // every later view and save and freeze the table: refuse the move instead
+      structuredClone(next);
+      this.state = next;
     } catch (e) {
       console.warn('rejected action', action, e.message);
       return false;

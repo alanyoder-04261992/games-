@@ -54,7 +54,7 @@ const tile = `<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg" role
 
 export default {
   id: 'dogfight',
-  version: '3.2', // shown on the home tile; bump it whenever you improve the game
+  version: '3.3', // shown on the home tile; bump it whenever you improve the game
   name: 'Coastal Dogfight',
   tagline: '1940s fighters over a 20 km coastline. Fly together against raiders, or shoot each other down.',
   description:
@@ -88,6 +88,7 @@ export default {
   ],
   botLevels: { easy: 'Rookie', normal: 'Veteran', hard: 'Ace' },
   engine,
+  hostOnly: ['finish'], // only the host's device calls the results (core/room.js)
   bot: { choose: (view, legalMoves) => legalMoves[0] },
   pace: () => 1000,
   styles: [new URL('./dogfight.css', import.meta.url).href],

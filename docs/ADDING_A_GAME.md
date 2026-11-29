@@ -40,6 +40,7 @@ export default {
   seatLabels: ['Red', 'Blue'],   // optional
   teams: [[0, 2], [1, 3]],       // optional, for partnership games
   joinOrder: [1],                // optional: which seat the first friend gets
+  hostOnly: ['finish'],          // optional: move types only the host's device may send (a guest's are refused)
   sameDevice: 'open',            // optional: pass and play, several people on one device.
                                  //   'open' when nothing is hidden, 'private' when players have
                                  //   hidden hands (a "Pass to Sam" cover between people).
@@ -69,7 +70,7 @@ Plain functions with no DOM. Only the host's device runs them; everyone else jus
 | `setup({ seed, options })` | Returns a new game state. Use `seed` for any shuffling so games can be replayed. |
 | `actors(state)` | The seats that may act right now (usually one; several for things like "everyone ready"). |
 | `legal(state, seat)` | The moves that seat may make. Computer players choose from this list. |
-| `check(state, seat, move)` | *Optional.* `null` if the move is fine, otherwise a reason. Defaults to "is it in `legal`". |
+| `check(state, seat, move)` | *Optional.* `null` if the move is fine, otherwise a reason. Defaults to "this seat has a legal move", so write one. A guest's move comes from another device and can be anything: check types too (a card sent as `['AS']` or a number as `'800'` must not match a legal move). |
 | `apply(state, seat, move)` | Returns the **new** state. Must not change the old one (`structuredClone` it). Throw on illegal moves. |
 | `view(state, seat)` | What that seat is allowed to see. **Strip hidden information here** (other hands, the deck, the random seed). `seat` is `null` for spectators. |
 | `isOver(state)` | `true` when the game has finished. |
