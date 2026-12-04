@@ -153,3 +153,12 @@ test('easy computer only makes legal bids, even when it has to bid', () => {
   }
   assert.ok(forced >= 60);
 });
+
+test('Master computer players finish a whole game against Expert', () => {
+  const { s, steps, timing } = playGame(77, ['master', 'hard', 'master', 'hard'], { winScore: 500 });
+  assert.equal(s.phase, 'over');
+  assert.ok(steps > 20);
+  const avg = timing.play[0] / timing.play[1];
+  console.log('master+expert avg play decision ms', avg.toFixed(0));
+  assert.ok(avg < 400, 'a Master card choice stays quick enough for a phone');
+});

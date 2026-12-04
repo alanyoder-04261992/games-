@@ -7,7 +7,16 @@ import { ROOK_TILE as TILE } from './tile.js';
 
 export default {
   id: 'rook',
-  version: '2.8', // shown on the home tile; bump it whenever you improve the game (2.6: sure tricks off by default)
+  version: '2.9', // shown on the home tile; bump it whenever you improve the game (2.9: Master computer players, lay down sure tricks)
+  // shown once per device, the first time Rook opens after this update (core/app.js showNews)
+  news: {
+    id: '2.9',
+    title: 'New in Rook',
+    items: [
+      'Master computer players: a level above Expert. The host picks it in Settings → Computer players.',
+      'Lay down your cards: when the rest of the tricks are sure to be yours, tap “Lay down — the rest are mine” and the round plays itself out. Turn it on or off in Settings.',
+    ],
+  },
   sameDevice: 'private', // pass and play: several people on one device (hands are hidden: a cover screen between people)
   name: 'Rook',
   tagline: 'The classic trick-taking bidding game for four.',

@@ -25,7 +25,7 @@ import { chooseAction, suggestDiscard } from './ai.js';
 const POS = ['bottom', 'left', 'top', 'right'];
 const SPEED = { relaxed: 1.45, normal: 1, fast: 0.6, turbo: 0.3 };
 // prefsV 2: auto-play now starts off; older saved prefs drop their auto-play choice once.
-const PREF_DEFAULTS = { prefsV: 2, autoSingle: false, autoContinue: true, hints: false, bigCards: false, sortTrumpRight: true, table3d: true };
+const PREF_DEFAULTS = { prefsV: 2, autoSingle: false, autoContinue: true, layDown: true, hints: false, bigCards: false, sortTrumpRight: true, table3d: true };
 
 export function mount(ctx) {
   const ui = new RookTable(ctx);
@@ -241,6 +241,7 @@ class RookTable {
   settingsItems() {
     return [
       { label: 'Auto-play when only one card is legal', value: this.prefs.autoSingle, set: (v) => ((this.prefs.autoSingle = v), this.savePrefs(), this.maybeAuto()) },
+      { label: 'Lay down my cards when the rest of the tricks are sure to be mine', value: this.prefs.layDown, set: (v) => ((this.prefs.layDown = v), this.savePrefs(), this.renderPanel()) },
       { label: 'Auto-continue after each round', value: this.prefs.autoContinue, set: (v) => ((this.prefs.autoContinue = v), this.savePrefs()) },
       { label: 'Show suggestions (coach)', value: this.prefs.hints, set: (v) => ((this.prefs.hints = v), this.savePrefs(), this.renderAll()) },
       { label: 'Large cards', value: this.prefs.bigCards, set: (v) => ((this.prefs.bigCards = v), this.savePrefs(), this.layout(), this.renderAll()) },
@@ -357,6 +358,7 @@ class RookTable {
     this.speed = SPEED[msg.speed] ?? 1;
     this.t3d?.setSpeed(this.speed);
     this.claim = msg.claim;
+    this.canClaim = !!msg.canClaim;
     this.seq = msg.seq;
     this.waiting = false;
     this.sentCard = null;
@@ -952,7 +954,26 @@ class RookTable {
         text = follows ? `Follow ${PALETTE[led].name.toLowerCase()}${led === v.trump ? ' (trump)' : ''}.` : `No ${PALETTE[led].name.toLowerCase()} — play anything.`;
       }
       p.append(h('div.rk-prompt.turn', h('span.rk-dot'), text, h('small', ' Tap a card or drag it up.')));
+      // Every trick left is sure to be ours: lay the cards down instead of playing them one by one.
+      if (this.canClaim && this.prefs.layDown && !plays.length && this.client.layDown) {
+        p.append(
+          h(
+            'button.btn.gold.rk-laydown',
+            { title: 'The other team can’t win another trick this round', onclick: () => this.layDown() },
+            'Lay down — the rest are mine',
+          ),
+        );
+      }
     }
+  }
+
+  layDown() {
+    if (!this.canClaim || this.waiting) return;
+    this.waiting = true;
+    this.canClaim = false;
+    sound.chip();
+    this.client.layDown();
+    this.renderPanel();
   }
 
   bidPanel(p) {

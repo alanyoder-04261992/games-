@@ -1511,8 +1511,36 @@ async function showTable() {
     },
   });
   rematchFallback(stage, client);
+  showNews(game);
   if (client.isHost) client.send({ t: 'sync' });
   else client.send({ t: 'sync' });
+}
+
+// "New in <game>": a one-time note about what a game just gained (manifest `news`:
+// { id, title?, items: [text, ...] }). It shows once per device per news id, the first time
+// the game is opened after the update. Change the id to announce something new.
+function showNews(game) {
+  const news = game.news;
+  if (!news?.id || !news.items?.length) return;
+  const key = `gc.news.${game.id}`;
+  if (store.get(key) === news.id) return;
+  const cur = current;
+  const tryShow = (tries = 0) => {
+    if (current !== cur) return;
+    // wait for any open sheet (a pass-and-play cover, a modal) to close first
+    if (document.querySelector('.gc-modal-wrap, .gc-pass') && tries < 40) return setTimeout(() => tryShow(tries + 1), 1500);
+    store.set(key, news.id);
+    const sheet = modal(
+      h(
+        'div.gc-news',
+        h('div.gc-news-tag', 'New feature released'),
+        h('h2', news.title || `New in ${game.name}`),
+        h('ul', news.items.map((it) => h('li', it))),
+        h('div.gc-actions', h('button.btn.gold', { onclick: () => sheet.close() }, 'Got it')),
+      ),
+    );
+  };
+  setTimeout(tryShow, 1400);
 }
 
 // Play stats for the owner's dashboard (core/insights.js): one start per game on this device,

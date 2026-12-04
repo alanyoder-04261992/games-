@@ -782,6 +782,17 @@ export class HostRoom extends Emitter {
         this.#broadcastState(null);
         this.schedule();
         break;
+      case 'claim': {
+        // "Lay down": the leader shows they have every trick left, and the round plays out
+        const mine = this.deviceSeats(playerId);
+        const seat = mine.includes(msg.seat) ? msg.seat : this.#focus(p);
+        if (!this.started || !mine.includes(seat) || !this.#canLayDown(seat)) return this.#sendState(p, null);
+        this.claim = this.game.engine.claim(this.state);
+        this.#sendAll({ t: 'toast', text: `${this.seatInfo()[seat]?.name || 'Leader'} lays down the rest` });
+        this.#broadcastState(null);
+        this.schedule();
+        break;
+      }
       case 'sync':
         this.#sendState(p, null);
         break;
@@ -873,8 +884,16 @@ export class HostRoom extends Emitter {
       seats: this.seatInfo(),
       speed: this.settings.speed,
       claim: this.claim != null,
+      // this seat leads and is sure to take every trick left: it may lay its cards down
+      canClaim: this.#canLayDown(seat),
       over: engine.isOver(this.state),
     });
+  }
+
+  #canLayDown(seat) {
+    const engine = this.game.engine;
+    if (this.claim != null || seat == null || !engine.claim || engine.isOver(this.state)) return false;
+    return engine.actors(this.state)[0] === seat && engine.claim(this.state) != null;
   }
 
   #broadcastState(event) {
@@ -1101,6 +1120,10 @@ class LocalClient extends Emitter {
   }
   setAutopilot(on) {
     this.send({ t: 'autopilot', on });
+  }
+  // lay down a hand that takes every trick left (when the state says canClaim)
+  layDown() {
+    this.send({ t: 'claim', seat: this.lastState?.seat });
   }
   leave() {
     this.room.close();
@@ -1395,6 +1418,10 @@ export class GuestClient extends Emitter {
   }
   setAutopilot(on) {
     this.send({ t: 'autopilot', on });
+  }
+  // lay down a hand that takes every trick left (when the state says canClaim)
+  layDown() {
+    this.send({ t: 'claim', seat: this.lastState?.seat });
   }
   leave() {
     this.closed = true;
