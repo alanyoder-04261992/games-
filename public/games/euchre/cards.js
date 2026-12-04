@@ -3,7 +3,20 @@
 import { naturalSuit, rankOf, RANK_SHORT, isRed } from './engine.js';
 
 export const INK = { red: '#c8102e', black: '#17181c' };
-export const suitInk = (s) => (isRed(s) ? INK.red : INK.black);
+// The four-color deck (on by default): every suit gets its own color, so a club never looks
+// like a spade and a diamond never looks like a heart, even small or at a glance.
+export const FOUR_COLOR = { S: '#17181c', H: '#c8102e', D: '#1660d0', C: '#0f8a3c' };
+let fourColor = true;
+export const isFourColor = () => fourColor;
+// Switch the deck's colors (the table's "Four-color suits" setting). Cached art is redrawn.
+export function setFourColor(on) {
+  if (fourColor === !!on) return;
+  fourColor = !!on;
+  cache.clear();
+}
+export const suitInk = (s) => (fourColor ? FOUR_COLOR[s] : isRed(s) ? INK.red : INK.black);
+// the second robe color on the court cards, picked to contrast with the suit's color
+const robeInk = (s) => (fourColor ? (s === 'H' ? '#1f3f8f' : '#b3122b') : isRed(s) ? '#1f3f8f' : '#b3122b');
 
 // Suit shapes, drawn in a 0..100 box.
 export const PIP = {
@@ -55,8 +68,9 @@ const cache = new Map();
 function corner(rank, suit) {
   const ink = suitInk(suit);
   const label = RANK_SHORT[rank];
-  return `<text x="30" y="58" text-anchor="middle" font-family="${FONT}" font-weight="700" font-size="${label.length > 1 ? 44 : 50}" letter-spacing="-3" fill="${ink}">${label}</text>
-    ${pip(suit, 30, 86, 32)}`;
+  // a big index: the rank, and under it a large suit symbol (what shows when cards overlap)
+  return `<text x="31" y="54" text-anchor="middle" font-family="${FONT}" font-weight="700" font-size="${label.length > 1 ? 44 : 50}" letter-spacing="-3" fill="${ink}">${label}</text>
+    ${pip(suit, 31, 88, 44)}`;
 }
 
 // pip positions (x, y, upside-down?) for the number cards
@@ -107,7 +121,7 @@ export function cardFace(card) {
 // One half of a court card (the top half; the bottom is the same, turned around).
 function courtHalf(rank, suit) {
   const ink = suitInk(suit);
-  const alt = isRed(suit) ? '#1f3f8f' : '#b3122b';
+  const alt = robeInk(suit);
   const gold = '#e2a72e';
   const skin = '#f6d7b4';
   const hair = rank === 'Q' ? '#c9842f' : rank === 'K' ? '#8a8f98' : '#6b3e1c';

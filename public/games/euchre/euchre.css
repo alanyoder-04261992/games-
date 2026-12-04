@@ -98,7 +98,6 @@
 .eu-trump-badge.up { width: 30px; height: 42px; border-radius: 6px; border-width: 1.5px; animation: none; background: #fff; }
 .eu-trump-badge.up span { font-family: Georgia, serif; font-weight: 700; font-size: 14px; line-height: 1; display: flex; flex-direction: column; align-items: center; }
 .eu-trump-badge.up .eu-suit-icon { width: 14px; height: 14px; }
-.eu-trump-badge.up.red { color: #c8102e; } .eu-trump-badge.up.black { color: #17181c; }
 .eu-trump-badge.up.down { background: linear-gradient(135deg, #b0182f, #650818); border-color: rgba(243, 212, 138, 0.6); box-shadow: none; }
 @keyframes trumpIn { from { transform: scale(0.2) rotate(-90deg); opacity: 0; } }
 .eu-suit-icon { width: 1em; height: 1em; display: inline-block; vertical-align: -0.12em; }
@@ -241,7 +240,6 @@
 .eu-suit-btn:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35); }
 .eu-suit-btn .eu-suit-icon { width: 30px; height: 30px; }
 .eu-suit-btn small { color: #6b7280; font-weight: 600; font-size: 11px; }
-.eu-suit-btn.red { border-color: #c8102e; } .eu-suit-btn.black { border-color: #2b2d33; }
 .eu-suit-btn.best { box-shadow: 0 0 0 3px rgba(120, 255, 190, 0.7); }
 .eu-suit-btn:disabled { opacity: 0.35; cursor: not-allowed; background: #9aa3b2; position: relative; }
 .eu-suit-btn:disabled::after { content: ''; position: absolute; left: 10%; right: 10%; top: 50%; height: 3px; background: #b3261e; transform: rotate(-20deg); border-radius: 2px; }
