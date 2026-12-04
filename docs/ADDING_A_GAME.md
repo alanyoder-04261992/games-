@@ -32,6 +32,11 @@ public/games/my-game/
 export default {
   id: 'my-game',                 // folder name, used in saves and URLs
   version: '1.0',                // shown on the home tile; bump it every time you improve the game
+  news: {                        // what this version added: a one-time "New feature released" card
+    id: '1.0',                   //   on each device the first time the game opens after the update.
+    title: 'New in My Game',     //   Required from the first bump on: id must equal version
+    items: ['One plain sentence per new feature, and where to find it.'],
+  },
   name: 'My Game',
   tagline: 'One line for the home page tile.',
   description: 'A paragraph for the setup page.',

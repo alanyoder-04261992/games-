@@ -38,6 +38,13 @@ Games plug in as folders under `public/games/` — read `docs/ADDING_A_GAME.md` 
 
 - Every game's manifest has `version: '1.7'`, shown small in the corner of its home tile.
   **Bump it whenever you improve a game** (1.7 → 1.8). `tests/updates.test.mjs` checks it exists.
+- **Every bump announces itself.** Give the manifest a `news` block for the new version:
+  `news: { id: '1.8', title: 'New in <Game>', items: ['One plain sentence per new thing.'] }`
+  (`id` = the new `version`). The first time each device opens the game after the update, a
+  one-time "New feature released" card lists the items (`showNews` in `public/core/app.js`).
+  Replace the items each bump (only the newest note shows). Write them for players, not
+  developers: what's new and where to find it. `tests/updates.test.mjs` fails a bumped game
+  whose `news.id` doesn't match its version.
 - Deploys run `node tools/stamp-build.mjs`, which writes `public/build.json` (deploy id +
   game versions). Open pages notice a new deploy and show "Improved: <game> v1.8 — Tap to
   reload" (`public/core/updates.js`, which also does pull-to-refresh off the game table).

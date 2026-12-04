@@ -18,6 +18,33 @@ test('every game has a version for its home tile', () => {
   }
 });
 
+// Every improvement announces itself with a one-time "New feature released" card (manifest
+// `news`, shown by core/app.js). These are each game's versions from before that rule: once a
+// game's version goes past its number here, its manifest needs news for the new version.
+const VERSIONS_BEFORE_NEWS = {
+  broadside: '2.0', 'chinese-checkers': '1.3', dogfight: '3.3', 'escape-grind': '2.8', euchre: '1.5',
+  'four-in-a-row': '2.3', hexstead: '2.6', 'liars-dice': '1.3', pinochle: '1.4', rally: '2.7',
+  roofline: '1.4', rook: '2.8', 'shed-tycoon': '1.2', 'spit-speed': '1.2',
+};
+
+test('every improved game announces what is new (manifest news for its version)', async () => {
+  const { newer } = await import('../public/core/version.js');
+  for (const folder of registered) {
+    const src = fs.readFileSync(path.join(games, folder, 'index.js'), 'utf8');
+    const version = src.match(/^\s*version:\s*'([\d.]+)'/m)?.[1];
+    const news = src.match(/^\s*news:\s*\{([\s\S]*?)^\s*\},?\s*$/m)?.[1];
+    const before = VERSIONS_BEFORE_NEWS[folder];
+    const needed = !before || newer(version, before); // a game added from now on needs news too
+    if (!needed && !news) continue;
+    const file = `public/games/${folder}/index.js`;
+    assert.ok(news, `${file} is now v${version}: add news: { id: '${version}', title: 'New in …', items: ['…'] } saying what's new (see CLAUDE.md)`);
+    const id = news.match(/id:\s*'([^']+)'/)?.[1];
+    assert.equal(id, version, `${file}: news.id is '${id}' but the game is v${version}. Rewrite the news items for v${version} and set id: '${version}'`);
+    const items = news.match(/items:\s*\[([\s\S]*?)\]/)?.[1] || '';
+    assert.match(items, /['"`]\s*\S/, `${file}: news needs at least one item`);
+  }
+});
+
 test('stamp-build writes every game version into build.json', () => {
   const out = path.join(root, 'public', 'build.json');
   const before = fs.existsSync(out) ? fs.readFileSync(out) : null;
