@@ -3,7 +3,7 @@
 // online guests: it only ever renders the view it receives and sends actions back.
 import { h, sleep, clamp, avatar } from '../../core/util.js';
 import { sound } from '../../core/sound.js';
-import { DEFS, cardFace, cardBack, suitIcon } from './cards.js';
+import { DEFS, cardFace, cardBack, suitIcon, suitInk, setFourColor } from './cards.js';
 import {
   SUITS,
   SUIT_NAMES,
@@ -11,7 +11,6 @@ import {
   shortName,
   isLeft,
   isRight,
-  isRed,
   isTrump,
   legalPlays,
   naturalSuit,
@@ -24,7 +23,7 @@ import { chooseAction, bestDiscard } from './ai.js';
 
 const POS = ['bottom', 'left', 'top', 'right'];
 const SPEED = { relaxed: 1.45, normal: 1, fast: 0.6, turbo: 0.3 };
-const PREF_DEFAULTS = { autoSingle: true, autoContinue: true, hints: false, bigCards: false };
+const PREF_DEFAULTS = { autoSingle: true, autoContinue: true, hints: false, bigCards: false, fourColor: true };
 
 export function mount(ctx) {
   const ui = new EuchreTable(ctx);
@@ -46,6 +45,7 @@ class EuchreTable {
     this.seq = -1;
     this.speed = 1;
     this.prefs = { ...PREF_DEFAULTS, ...(ctx.prefs.get('euchre') || {}) };
+    setFourColor(this.prefs.fourColor);
     this.unsub = [];
     this.timers = new Set();
     this.build();
@@ -101,6 +101,11 @@ class EuchreTable {
       { label: 'Auto-continue after each hand', value: this.prefs.autoContinue, set: (v) => ((this.prefs.autoContinue = v), this.savePrefs()) },
       { label: 'Show suggestions (coach)', value: this.prefs.hints, set: (v) => ((this.prefs.hints = v), this.savePrefs(), this.renderAll()) },
       { label: 'Large cards', value: this.prefs.bigCards, set: (v) => ((this.prefs.bigCards = v), this.savePrefs(), this.layout(), this.renderAll()) },
+      {
+        label: 'Four-color suits (clubs green, diamonds blue)',
+        value: this.prefs.fourColor,
+        set: (v) => ((this.prefs.fourColor = v), this.savePrefs(), setFourColor(v), this.renderAll()),
+      },
     ];
   }
 
@@ -404,8 +409,8 @@ class EuchreTable {
       mid = h(
         'div.eu-contract.bidding',
         h(
-          `div.eu-trump-badge.up.${isRed(naturalSuit(up)) ? 'red' : 'black'}` + (down ? '.down' : ''),
-          { title: down ? `${cardName(up)} was turned down` : `Up-card: ${cardName(up)}` },
+          `div.eu-trump-badge.up` + (down ? '.down' : ''),
+          { style: { color: suitInk(naturalSuit(up)) }, title: down ? `${cardName(up)} was turned down` : `Up-card: ${cardName(up)}` },
           down ? null : h('span', shortName(up).replace(/[♠♥♦♣]/, ''), h('span', { html: suitIcon(naturalSuit(up)) })),
         ),
         h(
@@ -843,8 +848,8 @@ class EuchreTable {
         SUITS.map((s) => {
           const n = v.hand.filter((c) => isTrump(c, s)).length;
           return h(
-            `button.eu-suit-btn.${isRed(s) ? 'red' : 'black'}` + (hint?.type === 'call' && hint.suit === s ? '.best' : ''),
-            { disabled: s === banned, onclick: () => this.act({ type: 'call', suit: s, alone: this.aloneToggle && v.options.allowAlone !== false }), 'aria-label': `Name ${SUIT_NAMES[s]} trump` },
+            `button.eu-suit-btn` + (hint?.type === 'call' && hint.suit === s ? '.best' : ''),
+            { style: { borderColor: suitInk(s), color: suitInk(s) }, disabled: s === banned, onclick: () => this.act({ type: 'call', suit: s, alone: this.aloneToggle && v.options.allowAlone !== false }), 'aria-label': `Name ${SUIT_NAMES[s]} trump` },
             h('span', { html: suitIcon(s) }),
             SUIT_NAMES[s],
             h('small', s === banned ? 'turned down' : `${n} in hand`),
