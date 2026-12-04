@@ -222,6 +222,9 @@ code { background: var(--panel-2); padding: 0.1em 0.4em; border-radius: 6px; fon
 .gc-modal.wide { width: min(720px, 100%); }
 .gc-modal-wrap.open .gc-modal { transform: none; }
 .gc-modal h2 { font-family: var(--display); text-transform: none; letter-spacing: 0; color: var(--text); font-size: 28px; margin: 0 0 16px; }
+.gc-news-tag { display: inline-block; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.12em; color: #1b1405; background: var(--gold); border-radius: 999px; padding: 4px 10px; margin-bottom: 10px; }
+.gc-news ul { margin: 0 0 8px; padding-left: 20px; line-height: 1.5; }
+.gc-news li { margin: 0 0 10px; }
 .gc-modal h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--muted); margin: 18px 0 8px; }
 .gc-x { position: absolute; top: 12px; right: 12px; width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--panel); font-size: 22px; line-height: 1; cursor: pointer; color: var(--muted); }
 .gc-x:hover { color: var(--text); background: var(--panel-2); }

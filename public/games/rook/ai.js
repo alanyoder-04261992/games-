@@ -44,6 +44,12 @@ export const LEVELS = {
     label: 'Expert', playSamples: 160, bidSamples: 260, makeChance: 0.56, noise: 0, discardSamples: 55, discardCandidates: 8,
     fair: true, planV2: true, fairNatural: true, bidderTrumps: 5,
   },
+  // Above Expert: the same fair player (it never peeks at hidden cards), but it looks at far
+  // more possible deals before each bid, bury and card, so it misjudges less often.
+  master: {
+    label: 'Master', playSamples: 360, bidSamples: 480, makeChance: 0.55, noise: 0, discardSamples: 90, discardCandidates: 12,
+    fair: true, planV2: true, fairNatural: true, bidderTrumps: 5,
+  },
 };
 
 // ---- small seeded rng so bots are reproducible per decision ----

@@ -209,6 +209,7 @@
 .rk-prompt { background: rgba(5, 12, 22, 0.72); padding: 8px 16px; border-radius: 999px; font-weight: 600; font-size: 14px; border: 1px solid rgba(255, 255, 255, 0.1); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; text-align: center; backdrop-filter: blur(6px); }
 .rk-panel.discard .rk-prompt, .rk-panel.bid .rk-prompt { background: none; border: 0; padding: 0; }
 .rk-prompt small { color: var(--muted); font-weight: 500; }
+.rk-laydown { pointer-events: auto; animation: panelIn 0.35s ease; }
 .rk-prompt.turn { border-color: rgba(240, 195, 90, 0.55); box-shadow: 0 0 22px rgba(240, 195, 90, 0.25); animation: panelIn 0.35s ease; }
 .rk-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--gold); box-shadow: 0 0 10px var(--gold); animation: pulse 1.1s infinite; }
 .rk-count { background: rgba(255, 255, 255, 0.12); border-radius: 999px; padding: 1px 9px; font-weight: 800; }
