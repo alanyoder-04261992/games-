@@ -271,6 +271,13 @@
 .rk-trump-btn small { color: #6b7280; }
 .rk-trump-btn.red { border-color: #c0392b; } .rk-trump-btn.green { border-color: #24834a; } .rk-trump-btn.yellow { border-color: #d99a06; } .rk-trump-btn.black { border-color: #2b2d33; }
 .rk-last { text-align: center; }
+.rk-laid { text-align: center; }
+.rk-laid-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; margin: 0 0 6px; border-radius: 14px; background: rgba(255, 255, 255, 0.04); }
+.rk-laid-row.leader { background: rgba(240, 195, 90, 0.12); box-shadow: inset 0 0 0 1px rgba(240, 195, 90, 0.45); }
+.rk-laid-row > small { flex: none; width: 60px; text-align: left; color: var(--muted); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rk-laid-cards { display: flex; min-width: 0; }
+.rk-card.laid { position: relative; flex: none; width: 52px; height: 73px; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.35)); animation: panelIn 0.35s ease both; }
+.rk-laid .btn { margin-top: 10px; }
 .rk-last-row { display: flex; justify-content: center; gap: 10px; margin: 12px 0; flex-wrap: wrap; }
 .rk-last-card { display: flex; flex-direction: column; align-items: center; gap: 4px; opacity: 0.8; }
 .rk-last-card.won { opacity: 1; }

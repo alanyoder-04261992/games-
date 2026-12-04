@@ -7,14 +7,14 @@ import { ROOK_TILE as TILE } from './tile.js';
 
 export default {
   id: 'rook',
-  version: '2.9', // shown on the home tile; bump it whenever you improve the game (2.9: Master computer players, lay down sure tricks)
+  version: '2.10', // shown on the home tile; bump it whenever you improve the game (2.10: lay down shows every card at once)
   // shown once per device, the first time Rook opens after this update (core/app.js showNews)
   news: {
-    id: '2.9',
+    id: '2.10',
     title: 'New in Rook',
     items: [
+      'Lay down shows every card at once: when the rest of the tricks are sure to be yours, tap “Lay down — the rest are mine” and everyone’s remaining cards appear together, then the score. Turn the button on or off in Settings.',
       'Master computer players: a level above Expert. The host picks it in Settings → Computer players.',
-      'Lay down your cards: when the rest of the tricks are sure to be yours, tap “Lay down — the rest are mine” and the round plays itself out. Turn it on or off in Settings.',
     ],
   },
   sameDevice: 'private', // pass and play: several people on one device (hands are hidden: a cover screen between people)
@@ -81,11 +81,11 @@ export default {
     // "Claiming": when the leader is sure to take every trick, the round plays itself out.
     claim: (s) => (R.canClaim(s) ? s.round : null),
     claimActive: (s, round) => s.phase === 'play' && s.round === round,
+    // the leader lays the hand down: every trick left is played at once, all cards shown together
     claimMove: (s, seat) => {
       if (s.phase !== 'play') return null;
-      if (s.trick.plays.length === 0) return { type: 'play', card: R.claimOrder(s.hands[seat], s.trump, s.options.bird)[0] };
-      const cards = R.legalPlays(s, seat).sort((a, b) => R.cardPoints(a) - R.cardPoints(b) || R.strength(a, s.trump, s.options.bird) - R.strength(b, s.trump, s.options.bird));
-      return { type: 'play', card: cards[0] };
+      if (s.turn === seat && R.check(s, seat, { type: 'claim' }) === null) return { type: 'claim' };
+      return { type: 'play', card: R.claimPlay(s, seat) };
     },
   },
 

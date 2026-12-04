@@ -162,3 +162,84 @@ test('Master computer players finish a whole game against Expert', () => {
   console.log('master+expert avg play decision ms', avg.toFixed(0));
   assert.ok(avg < 400, 'a Master card choice stays quick enough for a phone');
 });
+
+// Play bot moves until `pick(state)` holds (or the game ends); returns that state.
+function playUntil(seed, pick, options = {}) {
+  let s = R.setup({ seed, options, firstDealer: 0 });
+  for (let i = 0; i < 20000 && s.phase !== 'over'; i++) {
+    if (pick(s)) return s;
+    const seat = R.actors(s)[0];
+    s = R.apply(s, seat, chooseAction(R.view(s, seat), R.legal(s, seat), 'normal'));
+  }
+  return null;
+}
+
+test('Lay down: one move plays every trick left at once, all to the leader’s team', () => {
+  let checked = 0;
+  for (let seed = 1; seed <= 40 && checked < 12; seed++) {
+    for (const bird of ['middle', 'high', 'low']) {
+      const s = playUntil(seed, (t) => t.phase === 'play' && R.canClaim(t), { bird });
+      if (!s) continue;
+      const leader = s.turn;
+      const other = [0, 1, 2, 3].find((x) => x !== leader && R.actors(s).includes(x) === false);
+      assert.ok(R.view(s, leader).canLayDown, 'the leader is offered the lay down');
+      assert.equal(R.view(s, other).canLayDown, false, 'nobody else is');
+      assert.ok(!R.legal(s, leader).some((a) => a.type === 'claim'), 'not a bot move');
+      assert.notEqual(R.check(s, other, { type: 'claim' }), null, 'only the leader may lay down');
+      const from = s.tricks.length;
+      const left = R.handSize(s.options) - from;
+      const after = R.apply(s, leader, { type: 'claim' });
+      assert.ok(after.phase === 'score' || after.phase === 'over', 'the round is over in one move');
+      const r = after.lastRound;
+      assert.deepEqual(r.laidDown, { seat: leader, from });
+      assert.equal(r.tricks.length - from, left);
+      for (const t of r.tricks.slice(from)) assert.equal(R.teamOf(t.winner), R.teamOf(leader), 'every laid-down trick is the leader’s team’s');
+      assert.ok(after.hands.every((hd, seat) => hd.length === 0 || seat === s.sittingOut), 'every hand is played out');
+      // the same as playing it out card by card with the sure-trick moves
+      let slow = s;
+      while (slow.phase === 'play' && slow.round === s.round) slow = R.apply(slow, slow.turn, { type: 'play', card: R.claimPlay(slow, slow.turn) });
+      assert.deepEqual(slow.scores, after.scores);
+      checked++;
+    }
+  }
+  assert.ok(checked >= 6, `lay downs checked: ${checked}`);
+});
+
+test('Lay down is refused when the other team could still win a trick', () => {
+  const s = playUntil(3, (t) => t.phase === 'play' && t.trick.plays.length === 0 && t.trump != null && !R.canClaim(t));
+  assert.ok(s);
+  assert.equal(R.view(s, s.turn).canLayDown, false);
+  assert.throws(() => R.apply(s, s.turn, { type: 'claim' }));
+});
+
+test('Full games where every sure leader lays down', () => {
+  for (const seed of [11, 12, 13]) {
+    let s = R.setup({ seed, options: { winScore: 500 }, firstDealer: 0 });
+    let laid = 0;
+    for (let i = 0; i < 20000 && s.phase !== 'over'; i++) {
+      const seat = R.actors(s)[0];
+      const v = R.view(s, seat);
+      if (v.canLayDown) {
+        s = R.apply(s, seat, { type: 'claim' });
+        laid++;
+        continue;
+      }
+      s = R.apply(s, seat, chooseAction(v, R.legal(s, seat), 'normal'));
+    }
+    assert.equal(s.phase, 'over');
+    assert.ok(laid > 0, 'someone laid down');
+    for (const h of s.history) if (!h.contract.solo) assert.equal(h.points[0] + h.points[1], 200);
+  }
+});
+
+test('"Play out sure tricks automatically" lays the hand down in one move too', async () => {
+  const { default: rook } = await import('../public/games/rook/index.js');
+  const s = playUntil(5, (t) => t.phase === 'play' && R.canClaim(t));
+  assert.ok(s);
+  const token = rook.engine.claim(s);
+  assert.notEqual(token, null);
+  const move = rook.engine.claimMove(s, s.turn);
+  assert.deepEqual(move, { type: 'claim' });
+  const after = rook.engine.apply(s, s.turn, move);
+  assert.equal(rook.engine.claimActive(after, token), false, 'nothing left to play out');
+});

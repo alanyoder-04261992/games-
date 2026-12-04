@@ -40,50 +40,6 @@ test('Rematch: the new game reaches every screen (move numbers keep counting up)
   assert.notEqual(last.view.phase, 'over');
 });
 
-test('Lay down: only the leader who has every trick left can lay down, and the round then plays out', async (t) => {
-  const room = open(rook);
-  t.after(() => room.close());
-  room.schedule = () => {}; // we make every move ourselves
-  const got = states(room);
-  room.start();
-  // bots play every seat (the host's too) until the host leads with every trick sure to be theirs
-  let found = false;
-  for (let i = 0; i < 4000 && !found; i++) {
-    const s = room.state;
-    if (s.phase === 'over') break;
-    const seat = rook.engine.actors(s)[0];
-    if (seat === 0 && rook.engine.claim(s) != null) found = true;
-    else {
-      // a claim the host can't make yet is ignored
-      if (i % 97 === 0 && !(seat === 0 && rook.engine.claim(s) != null)) {
-        room.local.send({ t: 'claim', seat: 0 });
-        assert.equal(room.claim, null, 'no lay down without a sure hand on lead');
-      }
-      room.applyAction(seat, rook.bot.choose(rook.engine.view(s, seat), rook.engine.legal(s, seat), 'normal'));
-    }
-  }
-  assert.ok(found, 'a position where the host can lay down came up');
-  room.local.send({ t: 'sync' });
-  await settle();
-  assert.equal(got.at(-1).canClaim, true, 'the host is offered the lay down');
-  const round = room.state.round;
-  room.local.send({ t: 'claim', seat: 0 });
-  assert.notEqual(room.claim, null, 'the round is being played out');
-  await settle();
-  assert.equal(got.at(-1).claim, true);
-  assert.equal(got.at(-1).canClaim, false);
-  // play it out with the claim's moves: the host's team takes every trick left
-  const team = 0;
-  const before = room.state.tricks.length;
-  while (room.claim != null && room.state.phase === 'play' && room.state.round === round) {
-    const seat = rook.engine.actors(room.state)[0];
-    room.applyAction(seat, rook.engine.claimMove(room.state, seat));
-  }
-  const tricks = room.state.phase === 'play' ? room.state.tricks : room.state.lastRound?.tricks || room.state.tricks;
-  if (Array.isArray(tricks)) for (const tr of tricks.slice(before)) assert.equal(tr.winner % 2, team);
-  assert.equal(room.claim, null, 'the play out ends with the round');
-});
-
 test('Seats: the host can move to another seat and swap back before the game', (t) => {
   const room = open(rook);
   t.after(() => room.close());
