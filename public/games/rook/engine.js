@@ -153,6 +153,7 @@ function deal(state, dealer) {
     trump: null,
     trick: null,
     tricks: [],
+    laidDown: null,
     points: [0, 0],
     ready: [false, false, false, false],
   });
@@ -212,6 +213,8 @@ export function legalPlays(state, seat) {
 export function check(state, seat, action) {
   if (!action || typeof action !== 'object') return 'Bad action';
   if (!actors(state).includes(seat)) return 'Not your turn';
+  // "Lay down": the leader shows every trick left is theirs (not in legal(), so bots never pick it)
+  if (action.type === 'claim') return state.phase === 'play' && canClaim(state) ? null : 'You can’t be sure of every trick yet';
   if (state.phase === 'discard') {
     if (action.type !== 'discard') return 'Choose cards to discard';
     const n = discardCount(state);
@@ -256,6 +259,9 @@ export function apply(prev, seat, action) {
       break;
     case 'play':
       doPlay(state, seat, action);
+      break;
+    case 'claim':
+      doClaim(state, seat);
       break;
     case 'ready':
       state.ready[seat] = true;
@@ -355,6 +361,22 @@ function doPlay(state, seat, { card, trump }) {
   }
 }
 
+// The leader lays down: every trick left is played out at once (the leader's trumps high to
+// low, then side winners; everyone else their least valuable legal card), ending the round.
+function doClaim(state, seat) {
+  state.laidDown = { seat, from: state.tricks.length };
+  const round = state.round;
+  while (state.phase === 'play' && state.round === round) doPlay(state, state.turn, { card: claimPlay(state, state.turn) });
+}
+
+// The card a seat plays while the leader's sure tricks are played out.
+export function claimPlay(state, seat) {
+  const bird = state.options.bird;
+  if (state.trick.plays.length === 0) return claimOrder(state.hands[seat], state.trump, bird)[0];
+  const cards = legalPlays(state, seat).sort((a, b) => cardPoints(a) - cardPoints(b) || strength(a, state.trump, bird) - strength(b, state.trump, bird));
+  return cards[0];
+}
+
 export function scoreRound(state) {
   const points = [0, 0];
   for (const t of state.tricks) points[teamOf(t.winner)] += t.points;
@@ -387,6 +409,7 @@ function endRound(state) {
     dealt: state.dealt.hands,
     bids: state.bidding.log,
     tricks: state.tricks.map((t) => ({ leader: t.leader, winner: t.winner, plays: t.plays })),
+    laidDown: state.laidDown || null, // { seat, from }: tricks from `from` on were laid down at once
   };
   state.history.push({
     round: summary.round,
@@ -445,6 +468,8 @@ export function view(state, seat) {
     myDiscards: isBidder ? state.discards : [],
     discardCount: state.phase === 'discard' ? discardCount(state) : 0,
     redeals: state.redeals,
+    // this seat leads and is sure to take every trick left: it may lay its cards down
+    canLayDown: me != null && state.phase === 'play' && state.turn === me && canClaim(state),
   });
 }
 
@@ -468,6 +493,8 @@ export function describe(action, name) {
       return `${name} buries ${action.count ?? action.cards?.length} cards`;
     case 'play':
       return `${name} plays ${cardName(action.card)}${action.trump ? ` and names ${action.trump} trump` : ''}`;
+    case 'claim':
+      return `${name} lays down the rest`;
     default:
       return '';
   }

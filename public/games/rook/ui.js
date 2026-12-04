@@ -358,7 +358,6 @@ class RookTable {
     this.speed = SPEED[msg.speed] ?? 1;
     this.t3d?.setSpeed(this.speed);
     this.claim = msg.claim;
-    this.canClaim = !!msg.canClaim;
     this.seq = msg.seq;
     this.waiting = false;
     this.sentCard = null;
@@ -422,6 +421,10 @@ class RookTable {
       }
       case 'play':
         await this.playAnimation(prev, next, seat, a);
+        break;
+      case 'claim':
+        this.tick(`${this.name(seat)} laid down the rest`);
+        await this.layDownReveal(next);
         break;
       case 'ready':
         this.view = next;
@@ -955,7 +958,7 @@ class RookTable {
       }
       p.append(h('div.rk-prompt.turn', h('span.rk-dot'), text, h('small', ' Tap a card or drag it up.')));
       // Every trick left is sure to be ours: lay the cards down instead of playing them one by one.
-      if (this.canClaim && this.prefs.layDown && !plays.length && this.client.layDown) {
+      if (v.canLayDown && this.prefs.layDown && !plays.length) {
         p.append(
           h(
             'button.btn.gold.rk-laydown',
@@ -968,12 +971,50 @@ class RookTable {
   }
 
   layDown() {
-    if (!this.canClaim || this.waiting) return;
-    this.waiting = true;
-    this.canClaim = false;
+    if (!this.view?.canLayDown || this.waiting) return;
     sound.chip();
-    this.client.layDown();
-    this.renderPanel();
+    this.act({ type: 'claim' });
+  }
+
+  // Someone laid down: the round is already over. Clear the table, then show every card that
+  // was laid down at once (who played what), and after that the round's score.
+  async layDownReveal(next) {
+    this.view = next;
+    this.selected.clear();
+    this.renderAll();
+    await this.wait(250);
+    if (this.dead || this.view !== next) return;
+    this.showLayDown(next);
+  }
+
+  showLayDown(v) {
+    const r = v.lastRound;
+    const ld = r?.laidDown;
+    if (!ld) return this.showSummary(v);
+    const tricks = r.tricks.slice(ld.from);
+    const bySeat = new Map();
+    for (const t of tricks) for (const p of t.plays) bySeat.set(p.seat, [...(bySeat.get(p.seat) || []), p.card]);
+    const seats = [0, 1, 2, 3].map((i) => (ld.seat + i) % 4).filter((s) => bySeat.has(s));
+    const pts = tricks.reduce((a, t) => a + sumPoints(t.plays.map((p) => p.card)), 0);
+    const n = tricks.length;
+    // fit a row of up to 10 cards in the box: overlap them as much as the width needs
+    const room = Math.min(470, window.innerWidth - 32) - 40 - 20 - 70; // box padding, row padding, name
+    const cw = 52;
+    const row = (cards) => {
+      const gap = cards.length > 1 ? Math.min(6, (room - cards.length * cw) / (cards.length - 1)) : 0;
+      return h(
+        'div.rk-laid-cards',
+        cards.map((c, i) => h('div.rk-card.laid', { html: cardFace(c), style: i ? { marginLeft: `${gap}px` } : null })),
+      );
+    };
+    const body = h(
+      'div.rk-laid',
+      h('h3', `${this.name(ld.seat)} laid down the rest`),
+      h('p', `Every trick left goes to ${this.teamName(teamOf(ld.seat))}: ${n} trick${n === 1 ? '' : 's'}, ${pts} points, and the last trick’s 20.`),
+      seats.map((s) => h('div.rk-laid-row' + (s === ld.seat ? '.leader' : ''), h('small', this.name(s)), row(bySeat.get(s)))),
+      h('button.btn.gold', { onclick: () => (this.closeModal(), this.showSummary(v)) }, 'See the score'),
+    );
+    this.openModal(body);
   }
 
   bidPanel(p) {
