@@ -57,7 +57,17 @@ const tile = `<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg" role
 
 export default {
   id: 'rally',
-  version: '2.7', // shown on the home tile; bump it whenever you improve the game
+  version: '2.8', // shown on the home tile; bump it whenever you improve the game
+  news: {
+    id: '2.8',
+    title: 'New in Ridgeline Rally',
+    items: [
+      'Real skies: every circuit now races under a photographed sky, which lights the cars, colours the distant hills and shines in the lake.',
+      'Real surfaces: the road, gravel, grass, fields, trees and barns are made from photographs.',
+      'Cars look better too: deeper paint that mirrors the sky, new head and tail lamps, dusty sills and proper shadows on the road.',
+      'The in-car camera has a new moulded dashboard with stitching and a cowl over the gauges.',
+    ],
+  },
   name: 'Ridgeline Rally',
   tagline: 'Country-road racing over hills, farms and lakeshores. Race your friends or the computer.',
   description:
