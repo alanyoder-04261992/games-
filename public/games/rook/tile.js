@@ -25,7 +25,7 @@ export const ROOK_TILE = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMid
   <defs>
     ${defs}
     <radialGradient id="rt-felt" cx=".5" cy=".42" r=".75">
-      <stop offset="0" stop-color="#37a066"/><stop offset=".45" stop-color="#22774a"/><stop offset="1" stop-color="#0d3a25"/>
+      <stop offset="0" stop-color="#23805d"/><stop offset=".45" stop-color="#156047"/><stop offset="1" stop-color="#093022"/>
     </radialGradient>
     <radialGradient id="rt-light" cx=".5" cy=".3" r=".55">
       <stop offset="0" stop-color="#fff6d8" stop-opacity=".28"/><stop offset="1" stop-color="#fff6d8" stop-opacity="0"/>
@@ -39,12 +39,12 @@ export const ROOK_TILE = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMid
       <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#000" flood-opacity=".45"/>
     </filter>
     <linearGradient id="rt-rail" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#8a5a32"/><stop offset=".45" stop-color="#5e3a1d"/><stop offset="1" stop-color="#2c170a"/>
+      <stop offset="0" stop-color="#7a4a28"/><stop offset=".45" stop-color="#4a2a16"/><stop offset="1" stop-color="#2c170a"/>
     </linearGradient>
   </defs>
   <rect width="${W}" height="${H}" fill="url(#rt-felt)"/>
   <rect width="${W}" height="${H}" fill="#000" filter="url(#rt-grain)"/>
-  <ellipse cx="200" cy="120" rx="120" ry="92" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="2"/>
+  <ellipse cx="200" cy="120" rx="120" ry="92" fill="none" stroke="#d6a452" stroke-opacity=".45" stroke-width="2"/>
   <rect width="${W}" height="${H}" fill="url(#rt-light)"/>
   ${nest}
   <g transform="translate(362 66)">
