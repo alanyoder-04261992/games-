@@ -10,7 +10,18 @@ const tile = `<svg viewBox="0 0 400 240" preserveAspectRatio="xMidYMid slice" ar
 
 export default {
   id: 'broadside',
-  version: '2.0', // shown on the home tile; bump it whenever you improve the game
+  version: '2.1', // shown on the home tile; bump it whenever you improve the game
+  news: {
+    id: '2.1',
+    title: 'New in Broadside',
+    items: [
+      'A rebuilt fleet: every warship has a properly shaped hull, stepped decks and bridges, guns, funnels, masts and boats, with real sunlight and shadows.',
+      'A real-looking sea: rolling waves, whitecaps, and foam washing along each hull.',
+      'Bigger moments: hits burst into fireballs and black smoke, and misses throw up a tall column of white water.',
+      'Shots are now marked with buoys: white for a miss, red in burning oil for a hit.',
+      'Sunk ships stay in sight, heeled over in a slick of oil, so you can see which squares they covered.',
+    ],
+  },
   sameDevice: 'private', // pass and play: several people on one device (hands are hidden: a cover screen between people)
   name: 'Broadside',
   tagline: 'Hide your fleet, then trade shots on a 3D sea.',
