@@ -239,6 +239,7 @@ table.res i{display:inline-block;width:10px;height:10px;border-radius:2px;margin
 // the import map above so the add-ons share one copy of it. Shaders are written in TSL.
 import * as THREE from 'three/webgpu';
 import { Fn, uniform, texture, pmremTexture, diffuseColor, normalWorld, uv, vec2, vec3, vec4, float, mix, smoothstep, pow, exp, dot, normalize, reflect, cos, positionWorld, positionGeometry, normalGeometry, cameraPosition, positionView, screenDPR, fract, floor, abs, hash, step, frontFacing, instancedDynamicBufferAttribute, pass, mrt, normalView, rtt, context, renderOutput, densityFogFactor, fog, atan, asin, fwidth, dFdx, dFdy, log2, max, normalMap, normalViewGeometry } from 'three/tsl';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 // =====================================================================
@@ -620,6 +621,7 @@ function curbTexture() {
   for (let i = 0; i < 4; i++) { x.fillStyle = i % 2 ? '#dcd9d0' : '#b5342a'; x.fillRect(0, i * 32, 64, 32); }
   const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = Math.min(8, renderer.getMaxAnisotropy()); return t;
 }
+const gravelStone = w => vec3(0.215, 0.172, 0.122).mul(tile('gravel', w.div(2.1))).mul(texture(makeDetailTexture(), w.mul(0.03)).g.mul(0.5).add(0.75));
 // The road surface, worked out per pixel from where it is across (m) and along (s) the road, so
 // nothing repeats: photographed asphalt, wheel tracks polished darker, repaired patches, sealed
 // cracks, gravel dust creeping in from the edges, and road paint worn through to the stones.
@@ -633,11 +635,12 @@ function tarmacMaterial() {
   const line = abs(texture(D, w.mul(0.031)).g.sub(0.5)), crack = smoothstep(fwidth(line).add(0.0012), fwidth(line).mul(2).add(0.005), line).oneMinus().mul(smoothstep(0.56, 0.66, texture(D, w.mul(0.0083)).g)).mul(near.mul(0.6).add(0.2));
   let col = vec3(0.079, 0.078, 0.076).mul(nA.mul(0.8).add(0.6)).mul(grain).mul(float(1).sub(wheels.mul(0.24))).mul(mix(float(1), float(0.62), patch)).mul(float(1).sub(crack.mul(0.42)));
   const dust = smoothstep(5.2, 6.7, am.add(nB.sub(0.5).mul(1.5)).add(nC.sub(0.5).mul(0.5)));
-  col = mix(col, vec3(0.2, 0.155, 0.105).mul(tile('gravel', w.div(2.1))), dust.mul(0.85));
+  const stones = gravelStone(w), rim = smoothstep(6.15, 6.75, am.add(nC.sub(0.5).mul(0.5))); // all gravel by the very edge, so no line shows where the shoulder begins
+  col = mix(col, stones, max(dust.mul(0.8), rim));
   const aa = fwidth(am).add(0.004), band = (d, half) => smoothstep(half, half.add(aa), d).oneMinus(), wear = smoothstep(0.28, 0.62, nC.mul(0.45).add(nB.mul(0.35)).add(grain.mul(0.22)));
   const white = band(abs(am.sub(5.62)), float(0.075)), yellow = band(am, float(0.065)).mul(step(fract(s.div(12)), 0.27)), paint = white.add(yellow).min(1).mul(wear.mul(0.75).add(0.17));
   col = mix(col, mix(vec3(0.56, 0.55, 0.5), vec3(0.6, 0.37, 0.05), yellow).mul(grain.mul(0.25).add(0.75)), paint);
-  const rough = float(0.88).sub(wheels.mul(0.2)).sub(patch.mul(0.1)).sub(paint.mul(0.2)).add(dust.mul(0.1)).add(nA.sub(0.5).mul(0.15));
+  const rough = float(0.88).sub(wheels.mul(0.2)).sub(patch.mul(0.1)).sub(paint.mul(0.2)).add(max(dust.mul(0.1), rim.mul(0.4))).add(nA.sub(0.5).mul(0.15));
   return new THREE.MeshStandardNodeMaterial({ colorNode: vec4(col, 1), roughnessNode: rough.clamp(0.4, 1), normalNode: normalMap(texture(PHOTO['asphalt-n'], w.div(1.6)), vec2(near.mul(0.7))), metalness: 0, aoNode: float(AMBIENT), polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
 }
 // a dirt stage: photographed earth, packed darker in two ruts, looser and paler between them
@@ -652,8 +655,8 @@ function dirtMaterial() {
 // the shoulder: crushed stone (or churned earth) by the road, giving way raggedly to the grass
 function shoulderMaterial(dirt) {
   const w = positionWorld.xz, D = makeDetailTexture(), inner = uv().x, edge = smoothstep(0.3, 0.62, inner.add(texture(D, w.mul(0.17)).r.sub(0.5).mul(0.9)).add(texture(D, w.mul(0.8)).r.sub(0.5).mul(0.45)));
-  const stone = dirt ? vec3(0.17, 0.12, 0.072).mul(tile('dirt', w.div(2.9))) : vec3(0.235, 0.19, 0.138).mul(tile('gravel', w.div(2.1)));
-  return lambert({ colorNode: vec4(mix(groundColor(), stone.mul(texture(D, w.mul(0.03)).g.mul(0.5).add(0.75)), edge), 1), polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+  const stone = dirt ? vec3(0.17, 0.12, 0.072).mul(tile('dirt', w.div(2.9))).mul(texture(D, w.mul(0.03)).g.mul(0.5).add(0.75)) : gravelStone(w);
+  return lambert({ colorNode: vec4(mix(groundColor(), stone, edge), 1), polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
 }
 function buildRoad(tr) {
   const N = T.N;
@@ -1225,7 +1228,7 @@ function makeCarModel(key, colorIdx, num, ghost) {
     piv.add(w); g.add(piv); parts.wheels.push(w); if (front) parts.steer.push(piv);
   }
   // a soft contact shadow so cars sit on the road even where real shadows are off
-  if (!ghost) { const sh2 = new THREE.Mesh(new THREE.PlaneGeometry(s.wid + 0.9, s.len + 1.0).rotateX(-Math.PI / 2), blobMat()); sh2.position.y = 0.09; sh2.renderOrder = 1; g.add(sh2); parts.blob = sh2; }
+  if (!ghost) { const sh2 = new THREE.Mesh(new THREE.PlaneGeometry(s.wid + 1.4, s.len + 1.4).rotateX(-Math.PI / 2), blobMat()); sh2.position.y = 0.09; sh2.renderOrder = 1; g.add(sh2); parts.blob = sh2; }
   return { group: g, parts };
 }
 // --- the cockpit, built once for your own car the first time you pick the in-car camera
@@ -1233,7 +1236,12 @@ const COCKPIT_MATS = {};
 function cockpitMats() {
   if (COCKPIT_MATS.dash) return COCKPIT_MATS;
   const std = (color, roughness, metalness = 0) => new THREE.MeshStandardMaterial({ color, roughness, metalness });
-  return Object.assign(COCKPIT_MATS, { dash: std(0x1a1b1e, 0.86), panel: std(0x2a2c31, 0.8), liner: std(0x7d7f84, 0.95), grip: std(0x121214, 0.7), metal: std(0x9ea3aa, 0.25, 0.9), mirror: std(0xb8c4d0, 0.04, 1), accent: std(0xb02a20, 0.45) });
+  // moulded plastic, leather and cloth: a fine grain from photographed grit, worn a little shinier in places
+  const grain = (hex, roughness, scale, depth) => {
+    const c = new THREE.Color(hex), P = positionGeometry, n = abs(normalGeometry), at = mix(mix(P.xy, P.zy, step(n.z, n.x)), P.xz, step(0.7, n.y)).mul(scale), g = tile('asphalt', at).r;
+    return new THREE.MeshStandardNodeMaterial({ colorNode: vec4(vec3(c.r, c.g, c.b).mul(g.sub(1).mul(depth).add(1)), 1), roughnessNode: float(roughness).add(texture(makeDetailTexture(), at.mul(0.06)).r.sub(0.5).mul(0.2)), aoNode: float(0.55), normalNode: normalMap(texture(PHOTO['asphalt-n'], at), vec2(0.35)) });
+  };
+  return Object.assign(COCKPIT_MATS, { dash: grain(0x1d1e20, 0.82, 5, 0.5), panel: grain(0x2b2b2d, 0.72, 5, 0.4), liner: grain(0x77787b, 0.95, 9, 0.5), grip: grain(0x141415, 0.58, 7, 0.4), seam: std(0x8d2a22, 0.8), gloss: std(0x08090a, 0.12), metal: std(0x9ea3aa, 0.25, 0.9), mirror: std(0xb8c4d0, 0.04, 1), accent: std(0xb02a20, 0.45) });
 }
 function drawGauges(ck, rpm, mph, gear) {
   const x = ck.gctx, W = 512, H = 176;
@@ -1259,40 +1267,47 @@ function makeCockpit(c) {
   const s = c.spec, k = carGeometry(c.key).cab, M = cockpitMats(), g = new THREE.Group(), e = k.eye;
   const add = (geo, mat, parent = g) => { const m = new THREE.Mesh(geo, mat); m.castShadow = false; m.receiveShadow = true; parent.add(m); return m; };
   // the dash runs from the windscreen base back to just in front of the wheel
+  const rbox = (w, h, d, r = 0.02) => new RoundedBoxGeometry(w, h, d, 3, Math.min(r, w / 2.05, h / 2.05, d / 2.05));
   const dRear = e.z - 0.6, depth = Math.max(0.3, dRear - k.zA), dw = k.hwA * 1.9;
-  add(new THREE.BoxGeometry(dw, 0.3, depth).translate(0, k.yA - 0.17, k.zA + depth / 2), M.dash);
-  add(new THREE.BoxGeometry(dw * 0.96, 0.22, 0.1).translate(0, k.yA - 0.36, dRear + 0.02), M.panel); // lower dash
+  // one moulding: its top crowns gently, rolls over a padded edge and tucks back under
+  const prof = new THREE.Shape(); prof.moveTo(-k.zA, k.yA - 0.02); prof.quadraticCurveTo(-(k.zA + depth * 0.5), k.yA + 0.015, -(dRear - 0.05), k.yA - 0.03); prof.quadraticCurveTo(-(dRear + 0.03), k.yA - 0.045, -(dRear + 0.02), k.yA - 0.1); prof.quadraticCurveTo(-(dRear - 0.01), k.yA - 0.18, -(dRear - 0.03), k.yA - 0.32); prof.lineTo(-k.zA, k.yA - 0.32); prof.closePath();
+  add(new THREE.ExtrudeGeometry(prof, { depth: dw, bevelEnabled: false, curveSegments: 10 }).translate(0, 0, -dw / 2).rotateY(Math.PI / 2), M.dash);
+  add(rbox(dw * 0.96, 0.22, 0.1).translate(0, k.yA - 0.36, dRear - 0.02), M.panel); // lower dash
+  add(new THREE.BoxGeometry(dw * 0.98, 0.004, 0.004).translate(0, k.yA - 0.112, dRear + 0.022), M.seam); // stitching along the padded edge
   // instrument binnacle and live gauges in front of the driver
-  add(new THREE.BoxGeometry(0.52, 0.05, 0.24).translate(e.x, k.yA + 0.075, dRear - 0.06), M.dash); // hood over the gauges
-  add(new THREE.BoxGeometry(0.5, 0.13, 0.18).translate(e.x, k.yA - 0.005, dRear - 0.08), M.dash);
+  const hood = new THREE.Shape(); hood.absellipse(0, 0, 0.265, 0.108, 0, Math.PI, false); hood.lineTo(-0.265, -0.09); hood.lineTo(0.265, -0.09); hood.closePath(); // an arched cowl over the gauges
+  const inside = new THREE.Path(); inside.absellipse(0, -0.004, 0.245, 0.09, 0, Math.PI, false); inside.lineTo(-0.245, -0.085); inside.lineTo(0.245, -0.085); inside.closePath(); hood.holes.push(inside);
+  add(new THREE.ExtrudeGeometry(hood, { depth: 0.2, bevelEnabled: true, bevelSize: 0.006, bevelThickness: 0.008, bevelSegments: 2, curveSegments: 24 }).translate(e.x, k.yA + 0.016, dRear - 0.13), M.dash);
+  const back = new THREE.Shape(); back.absellipse(0, 0, 0.25, 0.094, 0, Math.PI, false); back.lineTo(-0.25, -0.09); back.lineTo(0.25, -0.09); add(new THREE.ShapeGeometry(back, 24).translate(e.x, k.yA + 0.016, dRear - 0.075), M.gloss);
   const gc = document.createElement('canvas'); gc.width = 512; gc.height = 176; const gtex = new THREE.CanvasTexture(gc); gtex.colorSpace = THREE.SRGBColorSpace;
-  const face = add(new THREE.PlaneGeometry(0.46, 0.158).rotateX(-0.22).translate(e.x, k.yA - 0.0, dRear + 0.016), new THREE.MeshBasicMaterial({ map: gtex, fog: false }));
+  const face = add(new THREE.PlaneGeometry(0.375, 0.129).rotateX(-0.14).translate(e.x, k.yA + 0.032, dRear - 0.045), new THREE.MeshBasicMaterial({ map: gtex, fog: false }));
   // centre stack: two vents and a small screen; console and gear lever between the seats
-  add(new THREE.BoxGeometry(0.26, 0.2, 0.03).translate(0, k.yA - 0.17, dRear + 0.016), M.panel);
-  add(new THREE.BoxGeometry(0.2, 0.08, 0.01).translate(0, k.yA - 0.13, dRear + 0.033), new THREE.MeshBasicMaterial({ color: 0x0d2433, fog: false }));
-  for (const sx of [-1, 1]) add(new THREE.BoxGeometry(0.1, 0.05, 0.02).translate(sx * 0.07, k.yA - 0.22, dRear + 0.035), M.grip);
-  add(new THREE.BoxGeometry(0.22, 0.2, 0.75).translate(0, k.sillE + 0.12, dRear + 0.4), M.dash);
+  add(rbox(0.27, 0.22, 0.05, 0.022).translate(0, k.yA - 0.18, dRear + 0.012), M.panel);
+  add(rbox(0.215, 0.09, 0.012, 0.006).translate(0, k.yA - 0.135, dRear + 0.036), M.gloss);
+  for (const sx of [-1, 1]) { add(rbox(0.1, 0.05, 0.02, 0.01).translate(sx * 0.06, k.yA - 0.235, dRear + 0.034), M.gloss); for (const q of [-1, 0, 1]) add(rbox(0.09, 0.005, 0.012, 0.002).translate(sx * 0.06, k.yA - 0.235 + q * 0.014, dRear + 0.042), M.panel); }
+  add(rbox(0.22, 0.2, 0.75, 0.045).translate(0, k.sillE + 0.12, dRear + 0.4), M.dash);
   add(new THREE.CylinderGeometry(0.012, 0.015, 0.16, 8).rotateX(-0.25).translate(0, k.sillE + 0.29, dRear + 0.36), M.metal);
   add(new THREE.SphereGeometry(0.035, 12, 8).translate(0, k.sillE + 0.37, dRear + 0.34), M.grip);
   // steering wheel on its column, tilted towards the driver; it turns with the front wheels
   const col = new THREE.Group(); col.position.set(e.x, e.y - 0.43, e.z - 0.44); col.rotation.x = -0.38; g.add(col);
   add(new THREE.CylinderGeometry(0.03, 0.04, 0.3, 10).rotateX(Math.PI / 2).translate(0, 0, -0.16), M.grip, col);
   const wheel = new THREE.Group(); col.add(wheel);
-  add(new THREE.TorusGeometry(0.175, 0.019, 10, 40), M.grip, wheel);
-  add(new THREE.CylinderGeometry(0.058, 0.058, 0.05, 20).rotateX(Math.PI / 2), M.grip, wheel);
-  for (const a of [0, Math.PI, -Math.PI / 2]) add(new THREE.BoxGeometry(0.13, 0.03, 0.02).translate(0.09, 0, 0).rotateZ(a), M.panel, wheel);
+  add(new THREE.TorusGeometry(0.175, 0.0185, 14, 64), M.grip, wheel);
+  add(new THREE.TorusGeometry(0.157, 0.0016, 6, 64), M.seam, wheel); // stitching round the inside of the rim
+  add(new THREE.SphereGeometry(0.062, 28, 14).scale(1, 0.92, 0.42), M.grip, wheel); add(new THREE.TorusGeometry(0.03, 0.003, 8, 28).translate(0, 0, 0.022), M.metal, wheel);
+  for (const a of [0, Math.PI, -Math.PI / 2]) add(rbox(0.13, 0.036, 0.016, 0.008).translate(0.1, 0, 0).rotateZ(a), M.metal, wheel);
   add(new THREE.BoxGeometry(0.04, 0.012, 0.022).translate(0, 0.172, 0.004), M.accent, wheel); // top-centre stripe
   // door panels with an armrest, a headliner, and the rear-view mirror
   const doorTop = k.shE - 0.02, doorBot = k.sillE + 0.12, dz0 = k.zA + 0.1, dz1 = k.zEnd + 0.2;
   for (const sx of [-1, 1]) {
     const xi = sx * (k.hwE - 0.04);
-    add(new THREE.BoxGeometry(0.05, doorTop - doorBot, dz1 - dz0).translate(xi, (doorTop + doorBot) / 2, (dz0 + dz1) / 2), M.panel);
-    add(new THREE.BoxGeometry(0.1, 0.05, (dz1 - dz0) * 0.6).translate(xi - sx * 0.06, doorTop - 0.14, (dz0 + dz1) / 2 + 0.1), M.dash);
+    add(rbox(0.06, doorTop - doorBot, dz1 - dz0, 0.026).translate(xi, (doorTop + doorBot) / 2, (dz0 + dz1) / 2), M.panel);
+    add(rbox(0.1, 0.055, (dz1 - dz0) * 0.6, 0.024).translate(xi - sx * 0.06, doorTop - 0.14, (dz0 + dz1) / 2 + 0.1), M.dash);
   }
   add(new THREE.PlaneGeometry(k.wtE * 1.9, k.zR2 - k.zR1 + 0.1).rotateX(Math.PI / 2).translate(0, k.roofE - 0.035, (k.zR1 + k.zR2) / 2), M.liner);
   const my = k.roofR1 - 0.1, mz = k.zR1 + 0.06;
   add(new THREE.CylinderGeometry(0.008, 0.008, 0.07, 6).translate(0, my + 0.05, mz), M.grip);
-  add(new THREE.BoxGeometry(0.26, 0.075, 0.025).translate(0, my, mz), M.grip);
+  add(rbox(0.262, 0.08, 0.026, 0.012).translate(0, my, mz), M.grip);
   add(new THREE.PlaneGeometry(0.235, 0.058).translate(0, my, mz + 0.0135), M.mirror);
   c.model.group.add(g);
   const ck = { group: g, wheel, eye: e.clone(), gctx: gc.getContext('2d'), gtex, last: '' };
@@ -1342,10 +1357,11 @@ async function refreshThumbs() {
 let _blob = null;
 function blobMat() {
   if (_blob) return _blob;
-  const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d');
-  const gr = x.createRadialGradient(32, 32, 2, 32, 32, 32); gr.addColorStop(0, 'rgba(0,0,0,0.7)'); gr.addColorStop(0.5, 'rgba(0,0,0,0.45)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
-  x.fillStyle = gr; x.fillRect(0, 0, 64, 64);
-  _blob = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, opacity: BOOTQ.shadows ? 0.55 : 0.8, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6, fog: true });
+  // the shape of a car seen from above (about 1.9 by 4.4 m), dark right up to the sills, gone 0.7 m out
+  const W = 64, H = 128, c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d'), im = x.createImageData(W, H);
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) { const dx = Math.max(0, Math.abs((i + 0.5) / W - 0.5) * 3.3 - 0.75), dy = Math.max(0, Math.abs((j + 0.5) / H - 0.5) * 5.8 - 2.0), f = clamp(1 - Math.hypot(dx, dy) / 0.9, 0, 1); im.data[(j * W + i) * 4 + 3] = 235 * f * f * (3 - 2 * f); }
+  x.putImageData(im, 0, 0);
+  _blob = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, opacity: BOOTQ.shadows ? 0.5 : 0.8, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6, fog: true });
   return _blob;
 }
 
