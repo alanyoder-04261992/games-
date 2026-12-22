@@ -487,7 +487,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   function addSmoke([x, y, z]) {
     const ph = Math.random();
     for (let i = 0; i < 6; i++) {
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: smokeTex, color: '#ece7df', transparent: true, depthWrite: false, opacity: 0 }));
+      const sp = new THREE.Sprite(own(new THREE.SpriteMaterial({ map: smokeTex, color: '#ece7df', transparent: true, depthWrite: false, opacity: 0 })));
       board.add(sp);
       smoke.push({ sp, x, y, z, ph: ph + i / 6 });
     }
@@ -527,6 +527,11 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   let ghost = null;
   let destroyed = false;
 
+  // Things made for one island only. A rematch deals a new one, so they are freed then; without
+  // that a tablet's graphics memory fills up over an evening of games.
+  let perBoard = [];
+  const own = (thing) => (perBoard.push(thing), thing);
+
   function setBoard(view) {
     const key = JSON.stringify(view.hexes) + JSON.stringify(view.harbors);
     if (key === boardKey) return;
@@ -535,6 +540,8 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     ({ HEXES, VERTS, EDGES, HARBOR_SLOTS } = g);
     fitIsland(g);
     board.clear();
+    perBoard.forEach((thing) => thing.dispose());
+    perBoard = [];
     smoke = [];
     tiles = [];
     tokens = [];
@@ -542,7 +549,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     const batch = new Batcher();
     view.hexes.forEach((h, i) => {
       const hx = HEXES[i];
-      const top = tileTops[h.t].clone(); // its own copy: tiles light up and dim one by one
+      const top = own(tileTops[h.t].clone()); // its own copy: tiles light up and dim one by one
       const tile = new THREE.Mesh(hexGeo, [top, tileSides[h.t]]);
       tile.position.set(hx.x, BASE, hx.z);
       tile.receiveShadow = true;
@@ -553,8 +560,8 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       for (const p of decorate(batch, kit, h.t, hx, i * 97 + 13, TOP).smoke) addSmoke(p);
       if (h.n) {
         // a little self-light keeps the numbers crisp and cream-white under the tone mapping
-        const face = tokenTexture(h.n);
-        const tok = new THREE.Mesh(tokenGeo, [tokenSide, std('#ffffff', { map: face, emissive: '#ffffff', emissiveMap: face, emissiveIntensity: 0.28, roughness: 0.55 }), tokenSide]);
+        const face = own(tokenTexture(h.n));
+        const tok = new THREE.Mesh(tokenGeo, [tokenSide, own(std('#ffffff', { map: face, emissive: '#ffffff', emissiveMap: face, emissiveIntensity: 0.28, roughness: 0.55 })), tokenSide]);
         tok.position.set(hx.x, TOP + 0.022, hx.z);
         tok.rotation.y = Math.PI / 2;
         tok.castShadow = true;
@@ -578,6 +585,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     });
     surf.setShade(batch.spots, 2 * Math.max(5.6 * stretch.x, 5.6 * stretch.z), HEXES);
     batch.build(board);
+    board.children.forEach((m) => m.isInstancedMesh && own(m)); // the copies' positions; shapes are shared
 
     // harbors: a pier out to sea, planks to the two corners, a sign and a boat
     const r = seeded(5);
@@ -585,13 +593,13 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       const slot = HARBOR_SLOTS[hb.slot];
       const ang = Math.atan2(slot.nz, slot.nx);
       const grp = new THREE.Group();
-      const deck = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.035, 0.2), plank);
+      const deck = new THREE.Mesh(own(new THREE.BoxGeometry(0.62, 0.035, 0.2)), plank);
       deck.position.set(0.55, BASE + 0.02, 0);
       grp.add(deck);
       const posts = [[0.32, 0.09], [0.32, -0.09], [0.84, 0.09], [0.84, -0.09]].map(([px, pz]) => new THREE.CylinderGeometry(0.018, 0.018, 0.3, 7).translate(px, BASE - 0.08, pz));
       // and the pole that holds the sign up from the water
       posts.push(new THREE.CylinderGeometry(0.014, 0.018, 0.4, 7).translate(0.95, 0.1, 0));
-      grp.add(new THREE.Mesh(mergeGeometries(posts), postMat));
+      grp.add(new THREE.Mesh(own(mergeGeometries(posts)), postMat));
       grp.position.set(slot.x, 0, slot.z);
       grp.rotation.y = -ang;
       grp.traverse((m) => m.isMesh && ((m.castShadow = true), (m.receiveShadow = true)));
@@ -601,7 +609,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
         const vx = VERTS[v].x, vz = VERTS[v].z;
         const ex = slot.x + slot.nx * 0.3, ez = slot.z + slot.nz * 0.3;
         const len = Math.hypot(ex - vx, ez - vz);
-        const g = new THREE.Mesh(new THREE.BoxGeometry(len, 0.02, 0.06), gangplank);
+        const g = new THREE.Mesh(own(new THREE.BoxGeometry(len, 0.02, 0.06)), gangplank);
         g.position.set((vx + ex) / 2, BASE + 0.012, (vz + ez) / 2);
         g.rotation.y = -Math.atan2(ez - vz, ex - vx);
         g.castShadow = g.receiveShadow = true;
@@ -609,12 +617,13 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       }
       // shown in its own colours (no tone mapping) and never faded by the haze, so the far
       // harbors' rates stay as readable as the near ones
-      const sign = new THREE.Sprite(new THREE.SpriteMaterial({ map: harborSign(hb.type), depthWrite: false, toneMapped: false, fog: false }));
+      const sign = new THREE.Sprite(own(new THREE.SpriteMaterial({ map: own(harborSign(hb.type)), depthWrite: false, toneMapped: false, fog: false })));
       sign.scale.set(0.66, 0.66, 1);
       sign.position.set(slot.x + slot.nx * 0.95, 0.62, slot.z + slot.nz * 0.95);
       sign.renderOrder = 2;
       board.add(sign);
       const boat = buildBoat(r);
+      boat.traverse((m) => m.isMesh && (own(m.geometry), own(m.material)));
       // moored just off the pier, far enough out to float
       let out = 1.35;
       const moor = () => [slot.x + slot.nx * out + slot.nz * 0.35, slot.z + slot.nz * out - slot.nx * 0.35];
@@ -1226,6 +1235,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       timer.dispose();
       scene.environment?.dispose();
       sky.dispose();
+      perBoard.forEach((thing) => thing.dispose());
       surf.dispose();
       pmrem?.dispose();
       renderer?.dispose();
