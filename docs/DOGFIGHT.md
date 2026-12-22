@@ -26,9 +26,22 @@ npm start        # Game Center at http://localhost:8080, Coastal Dogfight is a t
 
 ## Graphics
 
-Rendering uses ACES tone mapping. The aircraft have metallic and glossy materials that reflect a blurred copy of the sky, and their paint is weathered with panel lines, rivets and chipped seams. The sea sums fifteen wave trains spread round the wind, each faded out before it is finer than a pixel so the distance never shimmers, with rougher and calmer wind patches, a sun glint that broadens with distance, light through the wave crests and gusty patches of whitecaps. Far out it fades to a sea haze darker than the sky. It shades shallow water turquoise and shows surf along the shore, using a depth map baked from the terrain. Trees are layered conifers and multi-crown broadleaves with trunks, with lone trees dotted among the fields. The sky runs from horizon haze to a deeper blue overhead, with light scattered round the sun, a sun disc and drifting wisps of high cirrus drawn with noise. Clouds have shaded bases, and contrails form above 2,700 m. Muzzle flashes light the wings, and the field of view widens with speed.
+Rendering uses AgX tone mapping with a gentle contrast curve (`develop`). High draws into an HDR target and adds bloom; Medium and Low develop the colour in each material (`directOutput`), so they need no full-screen pass.
 
-The **High** graphics setting adds bloom, which makes the sun, tracers, fires and explosions glow. It also turns on 4× multisampling, finer terrain and textures, and more trees. Phones default to Medium.
+- **Air.** Haze thins with height, turns blue with distance and warms toward the sun (`airFactor`, `airColor`). Everything solid, the sea and the particles use the same air.
+- **Ground.** A painted map with aerial-photo colours gives the lie of the land. The shader (`groundMaterial`) adds what the map is too coarse for: crisp fields with hedges and plough lines, tree crowns, broken rock on steep faces, grain in the grass, and bumps that catch the sun. The patterns come from tileable textures made at start-up (`DETAIL`, `canopyTexture`, `fieldsTexture`).
+- **Trees.** Real trees stand only near you and are planted in 200 m squares as you fly (`WOODS`, `updateTrees`). The closest have leafy crowns and shadows, the next ring is plain, and the painted forest takes over beyond that.
+- **Clouds.** Every puff in the sky is one sorted, instanced draw, lit from the sun's side with darker bases and bright rims. Their shadows on the land and sea come from a picture of them seen from above, shifted along the sun's rays.
+- **Sea.** One tileable picture of a wind-blown sea is laid over the water at four sizes, each sliding at the speed of waves that long, with sky reflection, a sun glint, foam in gusty patches, reef-green shallows and surf from a depth map baked from the terrain.
+- **Shadows.** The shadow map (High) covers the 70 m round your aircraft. Houses, trees and every other aircraft use cheap patches laid along the sun's rays (`ShadowDecals`, `updatePlaneShadows`), so phones have shadows too.
+- **Smoke and fire** are textured billows, each turned its own way, with smoke lit from the sun's side.
+- **Town.** Walls have rows of windows, some lit after dark, and roofs have tiles.
+
+The aircraft have metallic and glossy materials that reflect a blurred copy of the sky, and their paint is weathered with panel lines, rivets and chipped seams. Contrails form above 2,700 m, muzzle flashes light the wings, and the field of view widens with speed.
+
+The **High** setting adds bloom, 4× multisampling, the shadow map, finer terrain and textures, and more trees and cloud puffs. Phones default to Medium.
+
+**Keeping it fast.** Solid things are drawn near to far (aircraft and trees, ground, outer ground, water, sky last), and ground nobody can see (the sea bed, the coarse ground under the detailed core) is left out, so hidden pixels cost almost nothing. If a flight stays under about 36 frames a second, `keepPace` lowers the drawing resolution in small steps.
 
 ## The world
 
@@ -150,7 +163,7 @@ A co-op round starts in **free play**: no raiders. The menu shows a *Free play* 
 
 ## What's in it
 
-- **World.** About 30 km of procedural terrain. It has hills and ridges inland, chalk cliffs and beaches along the coast, a river with its estuary, a mountain lake, forests, a patchwork of fields with hedges, farms with barns and sheds, a harbour town with a church and fishing boats, and a lighthouse. The sea uses a wave shader, the sky has a sun, and there are sprite cumulus clouds you can fly through.
+- **World.** About 30 km of procedural terrain. It has hills and ridges inland, chalk cliffs and beaches along the coast, a river with its estuary, a mountain lake, forests, a patchwork of fields with hedges, farms with barns and sheds, a harbour town with a church and fishing boats, and a lighthouse. The sky has a sun and high cirrus, and there are cumulus clouds you can fly through.
 - **Airfield.** A marked runway (36/18), apron, three hangars, a control tower, a windsock, fuel tanks and two parked fighters.
 - **Ten aircraft.** Six 1940s fighters (one a two-seater with a rear gunner), a twin-engine bomber, two modern jets and an attack jet.
   - *Kestrel Mk IX*: elliptical wing, low wing loading, turns tightly, two cannon and four MGs.

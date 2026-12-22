@@ -54,7 +54,18 @@ const tile = `<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg" role
 
 export default {
   id: 'dogfight',
-  version: '3.3', // shown on the home tile; bump it whenever you improve the game
+  version: '3.4', // shown on the home tile; bump it whenever you improve the game
+  news: {
+    id: '3.4',
+    title: 'New in Coastal Dogfight',
+    items: [
+      'A more lifelike world: real-looking fields, hedges, forests, rock, sea and hazy distance.',
+      'New clouds, lit by the sun, that cast shadows on the land and the sea.',
+      'Every aircraft now has a shadow on the ground, on phones too. Watch yours to judge your height.',
+      'Billowing smoke and fire, and town windows that light up after dark.',
+      'If your device struggles, the picture softens a little by itself to keep the flying smooth.',
+    ],
+  },
   name: 'Coastal Dogfight',
   tagline: '1940s fighters over a 20 km coastline. Fly together against raiders, or shoot each other down.',
   description:

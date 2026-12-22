@@ -344,7 +344,8 @@ import * as THREE from 'three/webgpu';
 import {
   Fn, If, Discard, uniform, texture, attribute, uv as tslUv, float, vec2, vec3, vec4, normalize, mix, pow, clamp as tslClamp, max, dot, abs, length, exp, cos, sin,
   smoothstep, reflect, select, vertexStage, positionLocal, positionWorld, cameraPosition, cameraProjectionMatrix, modelViewMatrix, normalGeometry,
-  materialColor, instancedDynamicBufferAttribute, screenDPR, pass, densityFogFactor, context, renderOutput, fwidth, mx_noise_float, mx_fractal_noise_float, normalView, positionViewDirection,
+  materialColor, instancedDynamicBufferAttribute, screenDPR, pass, fog, context, renderOutput, fwidth, mx_noise_float, mx_fractal_noise_float, normalView, positionViewDirection,
+  cameraViewMatrix, dFdx, dFdy, min as tslMin, step, fract, floor, positionGeometry, transformNormalToView, cross,
 } from 'three/tsl';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
@@ -391,9 +392,10 @@ const settings = Object.assign({ control: touchDevice ? 'stick-assist' : 'mouse'
 let isTouch = settings.phone === 'on' || (settings.phone !== 'off' && touchDevice);
 if (isTouch && settings.control === 'mouse') settings.control = 'stick-assist';
 const QUALITY = {
-  low: { pr: 1, grid: 200, trees: 2000, clouds: 45, shadows: false, aa: false, tex: 1024, bloom: false, detail: false, ogrid: 170, otex: 1024, otrees: 900 },
-  medium: { pr: 1.5, grid: 280, trees: 5000, clouds: 75, shadows: false, aa: false, tex: 1024, bloom: false, detail: false, ogrid: 220, otex: 1024, otrees: 2200 },
-  high: { pr: 2, grid: 420, trees: 12000, clouds: 120, shadows: true, aa: true, tex: 2048, bloom: true, detail: true, ogrid: 300, otex: 2048, otrees: 5000 },
+  // trees: how many are kept standing round you, how far out they reach and how many are drawn in full detail; puffs: cloud puffs per cloud
+  low: { pr: 1, grid: 220, trees: 2600, treeR: 1000, treeN: 160, clouds: 55, puffs: 12, shadows: false, aa: false, tex: 1024, bloom: false, detail: false, ogrid: 170, otex: 1024 },
+  medium: { pr: 1.5, grid: 320, trees: 7000, treeR: 1500, treeN: 600, clouds: 80, puffs: 18, shadows: false, aa: false, tex: 1024, bloom: false, detail: false, ogrid: 240, otex: 1024 },
+  high: { pr: 2, grid: 500, trees: 18000, treeR: 2300, treeN: 1800, clouds: 120, puffs: 30, shadows: true, aa: true, tex: 2048, bloom: true, detail: true, ogrid: 320, otex: 2048 },
 };
 const BOOTQ = QUALITY[settings.quality] || QUALITY.medium;
 
@@ -410,8 +412,10 @@ renderer.setPixelRatio(Math.min(devicePixelRatio || 1, QUALITY[settings.quality]
 renderer.setSize(innerWidth, innerHeight, false);
 renderer.shadowMap.enabled = QUALITY[settings.quality].shadows;
 renderer.shadowMap.type = THREE.PCFShadowMap; // PCF is the soft filter since r182 (PCFSoftShadowMap is gone); sun.shadow.radius sets the softness
-renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.12;
-// Our TSL materials (sky, water, particles, tracers) (sky, water, particles, tracers) set fragmentNode, which skips the context's getOutput; this applies it (see applyOutputStyle)
+// AgX: colours roll off to white the way film does, instead of ACES's heavy contrast and neon greens
+const TONE = THREE.AgXToneMapping;
+renderer.toneMapping = TONE; renderer.toneMappingExposure = 1.35;
+// Our TSL materials (sky, water, particles, tracers) set fragmentNode, which skips the context's getOutput; this applies it (see applyOutputStyle)
 const withOutput = (node) => Fn((_, builder) => (builder.context.getOutput ? builder.context.getOutput(node, builder) : node))();
 const scene = new THREE.Scene();
 const HORIZON = new THREE.Color('#c3d3df'), ZENITH = new THREE.Color('#3d6aa3');
@@ -433,7 +437,7 @@ scene.add(sun, sun.target);
 const flash = new THREE.PointLight(0xffaa55, 0, 380, 0); scene.add(flash);
 const muzzleLight = new THREE.PointLight(0xffb060, 0, 26, 0); scene.add(muzzleLight);
 
-// Sky dome (TSL). The colour stays linear; the renderer's output pass applies ACES and sRGB to everything.
+// Sky dome (TSL). The colour stays linear; the renderer's output pass applies the tone mapping and sRGB to everything.
 // Haze at the horizon (it matches the fog), clearer blue higher up, light scattered round the sun, a sun disc that
 // the bloom catches, and high cirrus drawn with noise on a layer far overhead, drifting slowly with the wind.
 const skyU = { uZen: uniform(ZENITH), uMid: uniform(SKY_MID), uHor: uniform(HORIZON), uSun: uniform(SUN), uSea: uniform(SEA_HAZE), uTime: uniform(0),
@@ -449,7 +453,7 @@ const skyGradient = (d, s) => {
   col.addAssign(vec3(1, 0.9, 0.75).mul(pow(s, 12).mul(0.16).add(pow(s, 90).mul(0.4))).mul(skyU.uHalo)); // halo
   return col;
 };
-function makeSkyMat(cirrusOctaves = BOOTQ.detail ? 4 : 3) {
+function makeSkyMat() {
   const { uSun, uSea, uTime, uSunCol, uHalo, uCirrus, uStars } = skyU;
   const m = new THREE.NodeMaterial();
   m.side = THREE.BackSide; m.depthWrite = false; m.fog = false;
@@ -460,14 +464,13 @@ function makeSkyMat(cirrusOctaves = BOOTQ.detail ? 4 : 3) {
     const col = skyGradient(d, s).toVar();
     If(h.greaterThan(0.005), () => {
       // project onto a layer high overhead, stretch along the wind so the noise reads as wisps
-      const q = d.xz.div(h.add(0.1));
-      const w = vec2(q.x.mul(0.83).add(q.y.mul(0.55)), q.y.mul(0.83).sub(q.x.mul(0.55)));
-      const n = mx_fractal_noise_float(vec3(w.x.mul(0.7).add(uTime.mul(0.006)), w.y.mul(3.2), uTime.mul(0.003)), cirrusOctaves, 2.1, 0.5);
-      const patch = mx_noise_float(vec3(q.mul(0.22), 4.1));
-      const c = smoothstep(0.08, 0.6, n.add(patch.mul(0.4)).sub(0.05)).mul(smoothstep(0.015, 0.2, h)).mul(0.5);
-      col.assign(mix(col, uCirrus.add(vec3(0.4, 0.32, 0.2).mul(pow(s, 6)).mul(uHalo)), c));
+      const q = d.xz.div(h.add(0.12)), w = vec2(q.x.mul(0.83).add(q.y.mul(0.55)), q.y.mul(0.83).sub(q.x.mul(0.55))).add(vec2(uTime.mul(0.0012), 0));
+      const n = texture(DETAIL, w.mul(vec2(0.05, 0.09))).g.mul(0.5).add(texture(DETAIL, w.mul(vec2(0.03, 0.12)).add(0.37)).r.mul(0.5));
+      const patch = texture(DETAIL, q.mul(0.028).add(0.11)).g;
+      const c = smoothstep(0.42, 0.78, n.add(patch.sub(0.5).mul(0.9))).mul(smoothstep(0.08, 0.5, h)).mul(0.42);
+      col.assign(mix(col, uCirrus.mul(1.15).add(vec3(0.4, 0.32, 0.2).mul(pow(s, 6)).mul(uHalo)), c));
       // stars: the brightest specks of fine noise, fading out toward the horizon haze (only drawn at night)
-      col.addAssign(vec3(0.9, 0.93, 1).mul(pow(max(mx_noise_float(d.mul(420)), 0), 14).mul(uStars).mul(70).mul(smoothstep(0.03, 0.3, h)).mul(c.mul(1.6).oneMinus())));
+      If(uStars.greaterThan(0), () => { col.addAssign(vec3(0.9, 0.93, 1).mul(pow(max(mx_noise_float(d.mul(420)), 0), 14).mul(uStars).mul(70).mul(smoothstep(0.03, 0.3, h)).mul(c.mul(1.6).oneMinus()))); });
     });
     col.addAssign(uSunCol.mul(smoothstep(0.99955, 0.99978, s).mul(12))); // the sun (or the moon)
     If(h.lessThan(0), () => { col.assign(mix(skyU.uHor, uSea, tslClamp(h.negate().mul(60), 0, 1))); }); // below the horizon: sea haze, with a crisp edge
@@ -477,7 +480,7 @@ function makeSkyMat(cirrusOctaves = BOOTQ.detail ? 4 : 3) {
 }
 const skyMat = makeSkyMat();
 const sky = new THREE.Mesh(new THREE.SphereGeometry(1000, 32, 16), skyMat);
-sky.renderOrder = -10; sky.frustumCulled = false; scene.add(sky);
+sky.renderOrder = 10; /* after everything solid, so only the sky you can see is drawn */ sky.frustumCulled = false; scene.add(sky);
 
 // =====================================================================
 //  Geography
@@ -583,52 +586,70 @@ const onAirfield = (x, z) => Math.abs(x - AF.x) < 170 && Math.abs(z - AF.z) < 95
 // =====================================================================
 //  Shared water material
 // =====================================================================
-const fogU = { uFogColor: uniform(scene.fog.color), uFogDensity: uniform(FOG_DENSITY) };
+// The air. Haze thickens with distance and thins with height, so the view is murky down low and clear up high. Things a few
+// kilometres off turn faintly blue before they fade into the horizon haze, which glows on the sun's side.
+const fogU = { uFogColor: uniform(scene.fog.color), uFogDensity: uniform(FOG_DENSITY), uFogBlue: uniform(new THREE.Color('#8fb0d0')), uFogWarm: uniform(new THREE.Color('#fff0d8')), uFogWarmK: uniform(0.35) };
+const AIR_H = 1 / 2600; // haze scale height
+// how much of the haze lies between the camera and a point `toP` away
+const airFactor = (toP) => {
+  const cy = max(cameraPosition.y, 0), py = max(cameraPosition.y.add(toP.y), 0);
+  const avg = exp(cy.mul(-AIR_H)).add(exp(py.mul(-AIR_H))).add(exp(cy.add(py).mul(-AIR_H / 2)).mul(4)).div(6);
+  const od = length(toP).mul(fogU.uFogDensity);
+  return exp(od.mul(od).mul(avg).negate()).oneMinus();
+};
+const airColor = (toP, f, far = fogU.uFogColor) => {
+  const s = pow(max(dot(normalize(toP), skyU.uSun), 0), 5);
+  return mix(mix(fogU.uFogBlue, far, smoothstep(0, 0.75, f)), fogU.uFogWarm, s.mul(fogU.uFogWarmK).mul(f));
+};
 // How the frame reaches the canvas.
-// High: node materials output linear HDR into the RenderPipeline (scene pass + bloom), which tone-maps (ACES) and encodes
-// sRGB once at the end, with the scene's fog applied in linear light, exactly like the old WebGL post-processing path.
-// Medium and Low (phones): no full-screen pass at all. Every material tone-maps and encodes its own colour as it draws,
-// straight into the canvas, as the WebGL renderer did. That also brings back WebGL's order for the built-in materials
-// (terrain, buildings, trees, cloud sprites): fog after tone mapping, toward the fog colour as sRGB (WebGL passed it to
-// those shaders in output colour space), with see-through things blending in display space.
+// High: node materials output linear HDR into the RenderPipeline (scene pass + bloom), which tone-maps and encodes sRGB once at the end.
+// Medium and Low (phones): no full-screen pass at all. Every material tone-maps and encodes its own colour as it draws, straight into
+// the canvas. The haze is added in linear light before tone mapping in both, so far hills meet the sky at the same colour.
 const SCENE_FOG = scene.fog;
-const FOG_SRGB = uniform(SCENE_FOG.color.clone().convertLinearToSRGB());
+const sceneAir = (() => { const toP = positionWorld.sub(cameraPosition), f = airFactor(toP); return { f, c: airColor(toP, f) }; })();
+const SCENE_FOG_NODE = fog(sceneAir.c, sceneAir.f);
+scene.fog = null;
+// tone mapping, then a print-like finish: a touch more contrast and colour than plain AgX
+const develop = (c) => {
+  const o = renderOutput(c, TONE, THREE.SRGBColorSpace); o.premultipliedAlpha = false; // no material here has its colour multiplied by its alpha
+  const v = tslClamp(o.rgb, 0, 1);
+  const k = mix(v, v.mul(v).mul(v.mul(-2).add(3)), 0.42);
+  return vec4(tslClamp(mix(vec3(dot(k, vec3(0.2126, 0.7152, 0.0722))), k, 1.14), 0, 1), o.a);
+};
 let linearContext = null, directContext = null;
 const directOutput = (color, builder) => {
   if (builder.renderer.getRenderTarget() !== null) return color; // shadow maps and the reflection map stay linear
-  const mat = builder.material;
-  const out = renderOutput(color, THREE.ACESFilmicToneMapping, THREE.SRGBColorSpace);
-  out.premultipliedAlpha = !!mat?.premultipliedAlpha;
-  if (!mat || mat.fog === false) return out;
-  return vec4(mix(out.rgb, FOG_SRGB, densityFogFactor(fogU.uFogDensity)), out.a);
+  const mat = builder.material, lit = !mat || mat.fog === false ? color : vec4(mix(color.rgb, sceneAir.c, sceneAir.f), color.a);
+  return develop(lit);
 };
 function applyOutputStyle(q) {
   const direct = !QUALITY[q].bloom;
   if (!linearContext) { linearContext = renderer.contextNode; directContext = context({ ...linearContext.getFlowContextData(), getOutput: directOutput }); }
   // swapping the context node changes every render object's cache key, so materials build (once) for the new style
   renderer.contextNode = direct ? directContext : linearContext;
-  renderer.toneMapping = direct ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping; // NoToneMapping + linear output: no framebuffer target
+  renderer.toneMapping = direct ? THREE.NoToneMapping : TONE; // NoToneMapping + linear output: no framebuffer target
   renderer.outputColorSpace = direct ? THREE.LinearSRGBColorSpace : THREE.SRGBColorSpace;
-  scene.fog = direct ? null : SCENE_FOG; // on Medium/Low the fog is added in directOutput instead
+  scene.fogNode = direct ? null : SCENE_FOG_NODE; // on Medium/Low the haze is added in directOutput instead
 }
-// Sea, lake and river (TSL): fifteen wave trains spread round the wind, each faded out before it gets finer than
-// the pixel it lands in (so the distance never shimmers into rings), rougher and calmer wind patches, fresnel sky
-// reflection, a sun glint that widens as the waves it can't show add up, light through the wave crests, whitecaps,
-// shallow-water tint and surf from the baked depth map.
-const SEA_WAVES = (() => {
-  const r = mulberry32(77), w = []; let f = 0.035;
-  for (let i = 0; i < 15; i++) {
-    // long swells stay gentle; most of the slope is in the short chop
-    const ang = 0.6 + (r() - 0.5) * 2.4 * (0.45 + i / 28), slope = 0.045 + 0.085 * Math.exp(-(((i - 9) / 4.5) ** 2));
-    w.push({ dx: Math.cos(ang), dy: Math.sin(ang), f, a: slope / f, w: Math.sqrt(9.81 * f) * (0.9 + r() * 0.2), ph: r() * 6.283 });
-    f *= 1.42;
+// Sea, lake and river (TSL). One tileable picture of a wind-blown sea (slopes and height, from dozens of wave trains), laid over the
+// water at four sizes and headings, each sliding at the speed waves of that length travel. Its mipmaps smooth the distance, and the
+// sun glint widens there to make up for the ripples that are too small to draw. Fresnel sky reflection, light through the crests,
+// whitecaps in gusts, cloud shadows, shallow-water tint and surf from the baked depth map.
+const SEA_TEX = (() => {
+  const S = BOOTQ.detail ? 512 : 256, r = mulberry32(77), data = new Uint8Array(S * S * 4), gx = new Float32Array(S * S), gy = new Float32Array(S * S), hh = new Float32Array(S * S), W = 6.28318 / S;
+  for (let i = 0; i < 46; i++) {
+    const k = 3 + 30 * (i / 46) ** 1.6, a = 0.6 + (r() + r() - 1) * 1.5, kx = Math.round(Math.cos(a) * k), ky = Math.round(Math.sin(a) * k), kk = Math.hypot(kx, ky) || 1, slope = 0.3 + r() * 0.7, ph = r() * 6.283;
+    for (let y = 0; y < S; y++) { const p0 = ky * y * W + ph; for (let x = 0; x < S; x++) { const p = kx * x * W + p0, c = Math.cos(p) * slope, o = y * S + x; gx[o] += c * kx / kk; gy[o] += c * ky / kk; hh[o] += Math.sin(p) * slope / kk; } }
   }
-  return w;
+  let m = 0, mh = 0; for (let i = 0; i < gx.length; i++) { m = Math.max(m, Math.abs(gx[i]), Math.abs(gy[i])); mh = Math.max(mh, Math.abs(hh[i])); }
+  for (let i = 0; i < gx.length; i++) { data[i * 4] = 127.5 + 127.5 * gx[i] / m; data[i * 4 + 1] = 127.5 + 127.5 * gy[i] / m; data[i * 4 + 2] = 127.5 + 127.5 * hh[i] / mh; data[i * 4 + 3] = 255; }
+  return dataTex(data, S, S);
 })();
-const SEA_AMP = SEA_WAVES.reduce((t, v) => t + v.a, 0), CHOP_AMP = SEA_WAVES.slice(6).reduce((t, v) => t + v.a, 0);
+// size of a tile (m), heading, speed (m/s), steepness, share of the height
+const SEA_LAYERS = [[840, 0, 13, 0.16, 0.45], [237, 0.62, 7.5, 0.24, 0.33], [61, -0.5, 3.9, 0.32, 0.22], [13.7, 0.35, 1.9, 0.26, 0]];
 const waterU = {
-  uTime: uniform(0), uSun: uniform(SUN), uDeep: uniform(new THREE.Color('#0b2d40')), uShallow: uniform(new THREE.Color('#22606c')), uReef: uniform(new THREE.Color('#4aa39a')),
-  uSSS: uniform(new THREE.Color('#2e8c80')), uSea: uniform(SEA_HAZE), uGrid: uniform(new V3(HALF, 100, 1)), uGrid2: uniform(new V3(OUT, 400, 1)), ...fogU,
+  uTime: uniform(0), uSun: uniform(SUN), uDeep: uniform(new THREE.Color('#0f2c3c')), uShallow: uniform(new THREE.Color('#1d4853')), uReef: uniform(new THREE.Color('#446f69')),
+  uSSS: uniform(new THREE.Color('#2c7a70')), uSea: uniform(SEA_HAZE), uGrid: uniform(new V3(HALF, 100, 1)), uGrid2: uniform(new V3(OUT, 400, 1)), ...fogU,
   uLight: uniform(1), uGlint: uniform(new THREE.Color(1, 0.93, 0.82)), // daylight on the water and the glint's colour (time of day)
 };
 // a 1x1 placeholder; buildDepthTex() fills it in before the first frame
@@ -637,7 +658,7 @@ const waterDepthTex2 = new THREE.DataTexture(new Uint8Array(4), 1, 1, THREE.RGBA
 const waterMat = new THREE.NodeMaterial();
 waterMat.fog = false; // fogged by hand below, as before
 waterMat.fragmentNode = withOutput(Fn(() => {
-  const { uTime, uSun, uDeep, uShallow, uReef, uSSS, uSea, uGrid, uGrid2, uFogDensity, uLight, uGlint } = waterU;
+  const { uTime, uSun, uDeep, uShallow, uReef, uSSS, uSea, uGrid, uGrid2, uLight, uGlint } = waterU;
   const vW = positionWorld, p = vW.xz, dist = length(cameraPosition.sub(vW));
   const fp = max(length(fwidth(p)), 0.0005); // metres of water covered by one pixel here
   const tuv = p.add(uGrid.x).div(uGrid.y).add(0.5).div(uGrid.z);
@@ -646,44 +667,42 @@ waterMat.fragmentNode = withOutput(Fn(() => {
   const outside2 = tuv2.x.lessThan(0).or(tuv2.y.lessThan(0)).or(tuv2.x.greaterThan(1)).or(tuv2.y.greaterThan(1));
   const depth = select(outside, select(outside2, float(60), texture(waterDepthTex2, tuv2).r.mul(60)), texture(waterDepthTex, tuv).r.mul(60)).toVar();
   const calm = smoothstep(0, 6, depth).mul(0.65).add(0.35);
-  const patch = mx_noise_float(vec3(p.mul(0.0012), uTime.mul(0.008))).mul(0.4).add(0.85); // wind patches
-  const grad = vec2(0).toVar(), hgt = float(0).toVar(), chop = float(0).toVar(), lost = float(0).toVar();
-  for (const [i, v] of SEA_WAVES.entries()) {
-    const k = smoothstep(0.3, 1.1, fp.mul(v.f)).oneMinus(); // 0 once the wave is finer than about a pixel
-    const ph = dot(p, vec2(v.dx, v.dy)).mul(v.f).add(uTime.mul(v.w)).add(v.ph);
-    grad.addAssign(vec2(v.dx, v.dy).mul(cos(ph).mul(v.f * v.a).mul(k)));
-    hgt.addAssign(sin(ph).mul(v.a).mul(k));
-    if (i >= 6) chop.addAssign(sin(ph).mul(v.a));
-    lost.addAssign(k.oneMinus().mul((v.f * v.a) ** 2));
+  const patch = texture(DETAIL, p.mul(1 / 5200).add(uTime.mul(0.0004))).g.mul(0.9).add(0.42); // wind patches
+  const grad = vec2(0).toVar(), hgt = float(0).toVar();
+  for (const [L, ang, v, steep, share] of BOOTQ === QUALITY.low ? SEA_LAYERS.slice(0, 3) : SEA_LAYERS) {
+    const c = Math.cos(ang), s = Math.sin(ang);
+    const q = vec2(p.x.mul(c).add(p.y.mul(s)), p.y.mul(c).sub(p.x.mul(s))), t = texture(SEA_TEX, q.sub(vec2(uTime.mul(v * 0.825), uTime.mul(v * 0.565))).div(L));
+    const g = t.rg.mul(2).sub(1).mul(steep);
+    grad.addAssign(vec2(g.x.mul(c).sub(g.y.mul(s)), g.y.mul(c).add(g.x.mul(s))));
+    if (share) hgt.addAssign(t.b.mul(2).sub(1).mul(share));
   }
   const amp = calm.mul(patch);
-  const n = normalize(vec3(grad.x.mul(amp).mul(-0.75), 1, grad.y.mul(amp).mul(-0.75)));
+  const n = normalize(vec3(grad.x.mul(amp).negate(), 1, grad.y.mul(amp).negate()));
+  const shade = cloudShade(p, vW.y);
   const V = normalize(cameraPosition.sub(vW));
   const fres = pow(max(dot(n, V), 0).oneMinus(), 5).mul(0.98).add(0.02);
   const R = reflect(V.negate(), n).toVar();
   const sd = max(dot(R, uSun), 0);
-  const skyc = skyGradient(vec3(R.x, max(R.y, 0), R.z), sd).mul(0.82); // the sea mirrors a dimmer sky than the sky itself
+  const skyc = skyGradient(normalize(vec3(R.x, abs(R.y).add(0.06), R.z)), sd).mul(shade.mul(0.3).add(0.52)); // the sea mirrors a dimmer sky than the sky itself
   const deepc = mix(uShallow, uDeep, smoothstep(0, 0.6, V.y));
   const body = mix(deepc, uReef, smoothstep(0.5, 14, depth).oneMinus().mul(0.9)).toVar();
   // sunlight through the crests, seen at a low angle
-  const hn = hgt.div(SEA_AMP).mul(amp);
+  const hn = hgt.mul(amp);
   body.addAssign(uSSS.mul(max(hn.mul(2.2).add(0.15), 0)).mul(pow(V.y.oneMinus(), 3)).mul(0.35).mul(smoothstep(0, 4, depth)));
-  const col = mix(body.mul(uLight), skyc, fres.mul(0.62)).toVar();
+  const col = mix(body.mul(uLight).mul(shade), skyc, fres.mul(0.72)).toVar();
   // sun glint: sharp up close, broader and dimmer where the waves it can't draw make the sea rougher
-  const shin = mix(float(900), float(45), smoothstep(0.0, 0.02, lost.mul(amp)));
-  col.addAssign(uGlint.mul(pow(sd, shin).mul(shin.mul(0.005)).add(pow(sd, 18).mul(0.05))));
-  // whitecaps on the tallest crests near the camera
-  const fn = mx_noise_float(vec3(p.mul(0.08), uTime.mul(0.12)));
-  const cn = chop.div(CHOP_AMP).mul(patch);
-  const gust = smoothstep(0.05, 0.55, mx_noise_float(vec3(p.mul(0.005), uTime.mul(0.02).add(7.0)))); // whitecaps come in gusty patches
-  const foam = smoothstep(0.56, 0.82, cn.add(fn.mul(0.3))).mul(gust).mul(smoothstep(700, 2200, dist).oneMinus()).mul(smoothstep(3, 12, depth)).mul(0.5);
-  col.assign(mix(col, vec3(0.88, 0.92, 0.93).mul(uLight), foam));
+  const lost = smoothstep(0.02, 5, fp), shin = mix(float(700), float(34), lost.sqrt());
+  col.addAssign(uGlint.mul(shade).mul(pow(sd, shin).mul(shin.mul(0.004).add(0.05)).add(pow(sd, 14).mul(0.05))));
+  // whitecaps: the tops of the taller waves tear into foam, in gusty patches
+  const tear = texture(DETAIL, p.mul(1 / 23).sub(uTime.mul(0.02))).r, gust = smoothstep(0.42, 0.72, texture(DETAIL, p.mul(1 / 1900).add(uTime.mul(0.0015))).g);
+  const foam = smoothstep(0.34, 0.62, hn.add(tear.sub(0.5).mul(0.55))).mul(gust.mul(0.9).add(0.1)).mul(smoothstep(1500, 6000, dist).oneMinus()).mul(smoothstep(3, 12, depth)).mul(0.6);
+  col.assign(mix(col, vec3(0.7, 0.75, 0.77).mul(uLight).mul(shade), foam));
   const wob = sin(p.x.mul(0.09).add(uTime.mul(0.8))).mul(sin(p.y.mul(0.11).sub(uTime.mul(0.6))));
   const band = smoothstep(0, 2.4, depth.add(wob.mul(0.5))).oneMinus();
-  const surf = band.mul(sin(depth.mul(2.8).sub(uTime.mul(1.7)).add(wob)).mul(0.45).add(0.55));
-  col.assign(mix(col, vec3(0.92, 0.95, 0.95).mul(uLight), tslClamp(surf, 0, 1).mul(0.75).mul(smoothstep(2500, 9000, dist).oneMinus())));
-  const f = exp(uFogDensity.mul(uFogDensity).mul(dist).mul(dist).negate()).oneMinus();
-  return vec4(mix(col, uSea, f), 1);
+  const surf = band.mul(sin(depth.mul(2.8).sub(uTime.mul(1.7)).add(wob)).mul(0.45).add(0.55)).mul(tear.mul(1.5).add(0.2));
+  col.assign(mix(col, vec3(0.8, 0.84, 0.85).mul(uLight).mul(shade), tslClamp(surf, 0, 1).mul(0.75).mul(smoothstep(2500, 9000, dist).oneMinus())));
+  const toP = V.mul(dist).negate(), f = airFactor(toP);
+  return vec4(mix(col, airColor(toP, f, uSea), f), 1);
 })());
 function buildDepthTex() {
   const n1 = GN + 1, data = new Uint8Array(n1 * n1 * 4);
@@ -705,6 +724,8 @@ function buildDepthTex() {
 // washed them out and faded their shadows, and only material.envMap honours envMapIntensity.
 let envMap = null;
 const PBR_MATS = [];
+// Perspex: nearly clear face on, a mirror for the sky along its edges.
+function glazing(m) { m.opacityNode = mix(float(m.opacity), float(0.85), pow(abs(dot(normalView, positionViewDirection)).oneMinus(), 1.8)); return m; }
 function pbr(params) { const m = new THREE.MeshStandardNodeMaterial(params); m.envMap = envMap; PBR_MATS.push(m); return m; }
 function buildEnv(groundHex = 0x51603c) {
   try {
@@ -726,27 +747,33 @@ class Particles {
     this.pos = new Float32Array(max * 3); this.col = new Float32Array(max * 3); this.a = new Float32Array(max); this.sz = new Float32Array(max);
     this.vel = new Float32Array(max * 3); this.life = new Float32Array(max); this.maxLife = new Float32Array(max);
     this.grow = new Float32Array(max); this.drag = new Float32Array(max); this.grav = new Float32Array(max); this.a0 = new Float32Array(max);
-    this.kind = new Uint8Array(max); this.c0 = new Float32Array(max * 3);
+    this.kind = new Uint8Array(max); this.c0 = new Float32Array(max * 3); this.spin = new Float32Array(max);
     // WebGPU draws points one pixel wide, so each particle is an instanced camera-facing quad (a Sprite drawn
     // `count` times) sized in pixels like the old gl_PointSize. Per particle: (x, y, z, size) and (r, g, b, alpha).
     this.ps = new THREE.InstancedBufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage);
     this.ca = new THREE.InstancedBufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage);
+    // and which way the puff is turned, and how much of the billow picture shows (0 = a plain dot: sparks, wreckage, lamps)
+    this.pb = new THREE.InstancedBufferAttribute(new Float32Array(max * 2), 2).setUsage(THREE.DynamicDrawUsage);
     this.uScale = uniform(400); // drawing-buffer height / (2 tan(fov / 2)), set in onResize and updateFov
-    const iPS = instancedDynamicBufferAttribute(this.ps), iCA = instancedDynamicBufferAttribute(this.ca);
-    const { uFogColor, uFogDensity } = fogU;
+    const iPS = instancedDynamicBufferAttribute(this.ps), iCA = instancedDynamicBufferAttribute(this.ca), iPB = instancedDynamicBufferAttribute(this.pb);
     const m = new THREE.PointsNodeMaterial({ transparent: true, depthWrite: false, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending, sizeAttenuation: false });
     m.fog = false; // fogged by hand, per particle
     m.positionNode = iPS.xyz;
     const depth = modelViewMatrix.mul(vec4(iPS.xyz, 1)).z.negate();
     // gl_PointSize was in drawing-buffer pixels; sizeNode is in CSS pixels (the material multiplies by the pixel ratio)
     m.sizeNode = tslClamp(iPS.w.mul(this.uScale).div(depth.max(0.1)), 1, 480).div(screenDPR);
-    const vFog = vertexStage(exp(uFogDensity.mul(uFogDensity).mul(depth).mul(depth).negate()).oneMinus());
+    const toP = iPS.xyz.sub(cameraPosition), vFog = vertexStage(airFactor(toP)), vAir = vertexStage(airColor(toP, airFactor(toP)));
+    const sunV = vertexStage(cameraViewMatrix.transformDirection(skyU.uSun)), puffs = puffTexture();
     m.fragmentNode = withOutput(Fn(() => {
-      const d = length(tslUv().sub(0.5)).mul(2);
-      const a = iCA.w.mul(smoothstep(0.25, 1, d).oneMinus()).toVar();
+      const q = tslUv().sub(0.5).mul(2), d = length(q), cs = cos(iPB.x), sn = sin(iPB.x);
+      const t = texture(puffs, vec2(q.x.mul(cs).sub(q.y.mul(sn)), q.x.mul(sn).add(q.y.mul(cs))).mul(0.225).add(0.25));
+      const a = iCA.w.mul(mix(smoothstep(0.25, 1, d).oneMinus(), t.a.mul(additive ? t.b.mul(1.25).add(0.1) : float(1)), iPB.y)).toVar();
       If(a.lessThan(0.004), () => { Discard(); });
-      const c = mix(additive ? iCA.xyz : iCA.xyz.mul(SMOKE_LIGHT), uFogColor, vFog);
-      return vec4(c, additive ? a.mul(vFog.oneMinus()) : a);
+      if (additive) return vec4(mix(iCA.xyz, pow(iCA.xyz, vec3(1.9)).mul(0.9), iPB.y), a.mul(vFog.oneMinus()));
+      // the billow's surface turned back to the way the puff lies, lit by the sun from its side
+      const nx = t.r.mul(2).sub(1), ny = t.g.mul(2).sub(1), n = vec3(nx.mul(cs).add(ny.mul(sn)), ny.mul(cs).sub(nx.mul(sn)), 0.55);
+      const lit = mix(float(1), dot(normalize(n), sunV).mul(0.5).add(0.5).mul(1.15).add(0.38), iPB.y);
+      return vec4(mix(iCA.xyz.mul(SMOKE_LIGHT).mul(lit), vAir, vFog), a);
     })());
     this.mat = m;
     this.points = new THREE.Sprite(m); this.points.count = 2; this.points.frustumCulled = false; this.points.renderOrder = additive ? 3 : 2;
@@ -760,13 +787,13 @@ class Particles {
     this.c0[i3] = r; this.c0[i3 + 1] = g; this.c0[i3 + 2] = b;
     this.col[i3] = r; this.col[i3 + 1] = g; this.col[i3 + 2] = b;
     this.life[i] = life; this.maxLife[i] = life; this.sz[i] = size; this.grow[i] = grow; this.a0[i] = a; this.a[i] = a;
-    this.drag[i] = drag; this.grav[i] = grav; this.kind[i] = kind;
+    this.drag[i] = drag; this.grav[i] = grav; this.kind[i] = kind; this.spin[i] = Math.random() * 6.283;
   }
   copy(d, s) {
     const d3 = d * 3, s3 = s * 3;
     for (let k = 0; k < 3; k++) { this.pos[d3 + k] = this.pos[s3 + k]; this.vel[d3 + k] = this.vel[s3 + k]; this.col[d3 + k] = this.col[s3 + k]; this.c0[d3 + k] = this.c0[s3 + k]; }
     this.life[d] = this.life[s]; this.maxLife[d] = this.maxLife[s]; this.sz[d] = this.sz[s]; this.grow[d] = this.grow[s]; this.a0[d] = this.a0[s]; this.a[d] = this.a[s];
-    this.drag[d] = this.drag[s]; this.grav[d] = this.grav[s]; this.kind[d] = this.kind[s];
+    this.drag[d] = this.drag[s]; this.grav[d] = this.grav[s]; this.kind[d] = this.kind[s]; this.spin[d] = this.spin[s];
   }
   update(dt) {
     for (let i = 0; i < this.n; i++) {
@@ -786,15 +813,17 @@ class Particles {
     }
     // pack the live particles for the GPU; draw at least 2 instances (an instance count of 1 vs >1 changes the
     // render object's cache key and would rebuild it), with spares fully transparent
-    const n = this.n, cnt = Math.max(2, n), P = this.ps.array, C = this.ca.array;
+    const n = this.n, cnt = Math.max(2, n), P = this.ps.array, C = this.ca.array, U = this.pb.array;
     for (let i = 0; i < n; i++) {
       const i3 = i * 3, i4 = i * 4;
       P[i4] = this.pos[i3]; P[i4 + 1] = this.pos[i3 + 1]; P[i4 + 2] = this.pos[i3 + 2]; P[i4 + 3] = this.sz[i];
       C[i4] = this.col[i3]; C[i4 + 1] = this.col[i3 + 1]; C[i4 + 2] = this.col[i3 + 2]; C[i4 + 3] = this.a[i];
+      U[i * 2] = this.spin[i]; U[i * 2 + 1] = this.kind[i] === 3 || this.sz[i] < 1 ? 0 : 1;
     }
     for (let i = n; i < cnt; i++) C[i * 4 + 3] = 0;
     this.points.count = cnt;
     for (const at of [this.ps, this.ca]) { at.clearUpdateRanges(); at.addUpdateRange(0, cnt * 4); at.needsUpdate = true; }
+    this.pb.clearUpdateRanges(); this.pb.addUpdateRange(0, cnt * 2); this.pb.needsUpdate = true;
   }
 }
 let smokeFX, fireFX;
@@ -806,6 +835,12 @@ let terrainCanvas = null, outerCanvas = null, mapCanvas = null;
 const loadText = $('loadtext'), loadBar = $('loadbar').firstElementChild;
 const progress = (t, f) => { loadText.textContent = t; loadBar.style.width = (f * 100).toFixed(0) + '%'; };
 
+// Drop the ground nobody can see (the sea bed, and the coarse outer ground under the detailed core): it would still be shaded.
+// With what is left drawn near to far (things, ground, outer ground, water, sky), hidden pixels cost next to nothing.
+function keepTriangles(geo, keep) {
+  const I = geo.index.array, out = []; for (let i = 0; i < I.length; i += 3) if (keep(I[i], I[i + 1], I[i + 2])) out.push(I[i], I[i + 1], I[i + 2]);
+  geo.setIndex(out);
+}
 async function buildWorld() {
   const Q = BOOTQ;
   GN = Q.grid; CELL = SIZE / GN;
@@ -839,27 +874,24 @@ async function buildWorld() {
   const pa = geo.attributes.position;
   for (let i = 0; i < pa.count; i++) pa.setY(i, HGT[i]);
   geo.computeVertexNormals();
-  const tex = new THREE.CanvasTexture(terrainCanvas); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = Math.min(8, renderer.getMaxAnisotropy());
-  const detail = makeDetailTexture();
-  // the colour map times three octaves of detail noise sampled in world XZ, so the ground has grain up close
-  const tmat = new THREE.MeshLambertNodeMaterial({ map: tex });
-  const wxz = positionWorld.xz;
-  const grain = texture(detail, wxz.mul(0.025)).r.mul(0.55).add(0.72).mul(texture(detail, wxz.mul(0.0037)).g.mul(0.36).add(0.82)).mul(texture(detail, wxz.mul(0.13)).r.mul(0.3).add(0.86));
-  tmat.colorNode = materialColor.mul(vec4(grain, grain, grain, 1));
-  const terrain = new THREE.Mesh(geo, tmat); terrain.receiveShadow = true; scene.add(terrain);
+  const tex = new THREE.CanvasTexture(terrainCanvas); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = Q.detail ? 8 : 2;
+  const tmat = groundMaterial(tex, terrainCanvas.mask, HALF);
+  const terrain = new THREE.Mesh(geo, tmat); terrain.receiveShadow = true; terrain.renderOrder = 1; scene.add(terrain);
+  keepTriangles(geo, (a, b, c) => HGT[a] > -4 || HGT[b] > -4 || HGT[c] > -4);
   {
     const og = new THREE.PlaneGeometry(OSIZE, OSIZE, GN2, GN2); og.rotateX(-Math.PI / 2);
     const opa = og.attributes.position; for (let i = 0; i < opa.count; i++) opa.setY(i, HGT2[i]); og.computeVertexNormals();
-    const otex = new THREE.CanvasTexture(outerCanvas); otex.colorSpace = THREE.SRGBColorSpace; otex.anisotropy = Math.min(8, renderer.getMaxAnisotropy());
-    const omat = new THREE.MeshLambertNodeMaterial({ map: otex }); omat.colorNode = materialColor.mul(vec4(grain, grain, grain, 1));
-    const outerMesh = new THREE.Mesh(og, omat); outerMesh.receiveShadow = true; scene.add(outerMesh);
+    const otex = new THREE.CanvasTexture(outerCanvas); otex.colorSpace = THREE.SRGBColorSpace; otex.anisotropy = Q.detail ? 8 : 2;
+    const outerMesh = new THREE.Mesh(og, groundMaterial(otex, outerCanvas.mask, OUT)); outerMesh.receiveShadow = true; outerMesh.renderOrder = 2; scene.add(outerMesh);
+    const lim = HALF - CELL2 * 0.6, under = i => Math.abs(opa.getX(i)) < lim && Math.abs(opa.getZ(i)) < lim;
+    keepTriangles(og, (a, b, c) => !(under(a) && under(b) && under(c)) && (HGT2[a] > -4 || HGT2[b] > -4 || HGT2[c] > -4));
   }
   buildDepthTex();
 
   // sea
-  const sea = new THREE.Mesh(new THREE.PlaneGeometry(240000, 240000, 1, 1).rotateX(-Math.PI / 2), waterMat); sea.position.y = 0; scene.add(sea);
+  const sea = new THREE.Mesh(new THREE.PlaneGeometry(240000, 240000, 1, 1).rotateX(-Math.PI / 2), waterMat); sea.position.y = 0; sea.renderOrder = 3; scene.add(sea);
   // lake
-  const lake = new THREE.Mesh(new THREE.CircleGeometry(LAKE.r * 1.6, 48).rotateX(-Math.PI / 2), waterMat); lake.position.set(LAKE.x, LAKE.level, LAKE.z); scene.add(lake);
+  const lake = new THREE.Mesh(new THREE.CircleGeometry(LAKE.r * 1.6, 48).rotateX(-Math.PI / 2), waterMat); lake.position.set(LAKE.x, LAKE.level, LAKE.z); lake.renderOrder = 3; scene.add(lake);
   // river ribbon
   {
     const pts = [], idx = []; let k = 0;
@@ -871,14 +903,14 @@ async function buildWorld() {
       k++;
     }
     const rg = new THREE.BufferGeometry(); rg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3)); rg.setIndex(idx);
-    const river = new THREE.Mesh(rg, waterMat); waterMat.side = THREE.DoubleSide; scene.add(river);
+    const river = new THREE.Mesh(rg, waterMat); waterMat.side = THREE.DoubleSide; river.renderOrder = 3; scene.add(river);
   }
   progress('Building the town…', 0.78); await nextFrame();
   buildAirfield();
   buildTown();
   progress('Planting forests…', 0.86); await nextFrame();
-  buildTrees(Q.trees);
-  buildOuterWorld(Q.otrees);
+  buildTrees(Q);
+  buildOuterWorld();
   progress('Seeding clouds…', 0.94); await nextFrame();
   buildClouds(Q.clouds);
   smokeFX = new Particles(4600, false);
@@ -892,12 +924,14 @@ async function buildColorMap(S, half = HALF, outer = false) {
   const ctx = c.getContext('2d'); const img = ctx.createImageData(S, S); const d = img.data;
   const step = half * 2 / S;
   const C = (r, g, b) => [r, g, b];
-  const SAND = C(214, 201, 158), WETSAND = C(168, 160, 126), MUD = C(112, 104, 76), FLOOR = C(70, 92, 88),
-    GRASS_A = C(84, 118, 54), GRASS_B = C(112, 140, 68), FOREST = C(40, 66, 33), ROCK = C(126, 121, 110), CHALK = C(206, 202, 186), MOOR = C(118, 120, 86),
-    TOWN_G = C(138, 128, 112), AF_G = C(118, 150, 80),
-    DSAND = C(222, 194, 138), DSHADE = C(196, 160, 106), REDROCK = C(168, 104, 72), TUNDRA = C(122, 124, 98), SNOW = C(236, 240, 244), GRAVEL = C(96, 96, 92),
-    JUNGLE = C(46, 112, 50), BEACH = C(232, 222, 186);
-  const FIELDS = [C(196, 176, 96), C(126, 152, 70), C(146, 116, 78), C(98, 130, 58), C(178, 162, 92), C(150, 160, 84)];
+  // colours read off aerial photographs: real grass and crops are far less green than they are in the mind's eye
+  const SAND = C(200, 186, 150), WETSAND = C(150, 138, 110), MUD = C(104, 94, 70), FLOOR = C(66, 86, 84),
+    GRASS_A = C(82, 91, 57), GRASS_B = C(112, 111, 74), FOREST = C(44, 58, 34), ROCK = C(116, 110, 100), CHALK = C(204, 198, 182), MOOR = C(106, 98, 70),
+    TOWN_G = C(128, 118, 102), AF_G = C(104, 110, 72),
+    DSAND = C(208, 178, 128), DSHADE = C(178, 144, 98), REDROCK = C(150, 98, 70), TUNDRA = C(112, 110, 86), SNOW = C(232, 236, 242), GRAVEL = C(92, 91, 87),
+    JUNGLE = C(50, 82, 40), BEACH = C(222, 210, 176);
+  // for the ground shader: how much is farmland, how much is forest, and how the field pattern is bent there
+  const MS = Math.min(S, 1024), mk = S / MS, mask = new Uint8Array(MS * MS * 4);
   const mix = (a, b, t) => { a[0] += (b[0] - a[0]) * t; a[1] += (b[1] - a[1]) * t; a[2] += (b[2] - a[2]) * t; };
   for (let py = 0; py < S; py++) {
     const z = -half + (py + 0.5) * step; const cx = coastX(z); const cl = cliffAt(z); const ta = tArc(z), td = tDes(z);
@@ -910,7 +944,7 @@ async function buildColorMap(S, half = HALF, outer = false) {
       const slope = Math.sqrt(sx * sx + sz * sz) / 40;
       const inland = cx - x; const wl = waterLevelAt(x, z);
       const n = perlin(x * 0.004, z * 0.004);
-      let col;
+      let col, farm = 0, wood = 0;
       if (h < wl - 0.3) { col = [...WETSAND]; mix(col, FLOOR, clamp((wl - h) / 22, 0, 1)); }
       else if (h < wl + 2.6 && slope < 0.3) { col = wl > 0.5 ? [...MUD] : [...SAND]; if (wl <= 0.5) { mix(col, inland < -2000 || td > 0.5 ? BEACH : ta > 0.5 ? GRAVEL : SAND, 0.8); mix(col, WETSAND, clamp(1 - (h - wl) / 1.2, 0, 1) * 0.6); } }
       else {
@@ -921,9 +955,9 @@ async function buildColorMap(S, half = HALF, outer = false) {
           const fx = Math.floor(wx / 240), fz = Math.floor(wz / 170); const ex = wx / 240 - fx, ez = wz / 170 - fz;
           const border = Math.min(ex, 1 - ex, ez, 1 - ez);
           const fc = FIELDS[Math.floor(hash2(fx, fz) * FIELDS.length)];
-          if (border < 0.05) mix(col, FOREST, 0.6); else mix(col, fc, 0.9);
+          farm = 1; if (border < 0.03) mix(col, FOREST, 0.6); else mix(col, fc, 0.9);
         }
-        const f = forestN(x, z); if (f > 0.08 && h < 620 + tAlp(x) * 300 && td < 0.5) mix(col, FOREST, smooth(0.08, 0.2, f) * 0.92);
+        const f = forestN(x, z); if (f > 0.08 && h < 620 + tAlp(x) * 300 && td < 0.5) { wood = smooth(0.05, 0.13, f) * (1 - td); mix(col, FOREST, wood * 0.92); }
         // the climates: desert sand and red rock in the south, tundra in the north, lush green on the islands
         if (td > 0) { const sc = [...DSAND]; mix(sc, DSHADE, clamp(n * 0.6 + 0.4, 0, 1) * 0.55); mix(sc, REDROCK, smooth(0.3, 0.75, slope)); mix(col, sc, td); }
         if (ta > 0) mix(col, TUNDRA, ta * 0.65);
@@ -934,31 +968,153 @@ async function buildColorMap(S, half = HALF, outer = false) {
         const snowLine = lerp(1150, 120, ta) + td * 3000;
         const snow = smooth(snowLine - 80, snowLine + 220, h + n * 25) * (1 - smooth(0.7, 1.3, slope) * 0.6);
         if (snow > 0) mix(col, SNOW, snow);
+        if (slope > 0.55) wood = 0; wood *= 1 - snow; if (inland < -2000) wood = 0;
         const tdist = Math.hypot(x - TOWN.x, z - TOWN.z); if (tdist < 650) mix(col, TOWN_G, (1 - tdist / 650) * 0.55);
-        if (onAirfield(x, z)) { col = [...AF_G]; mix(col, GRASS_B, ((Math.floor((x - AF.x) / 18) & 1) ? 0.25 : 0)); }
+        if (onAirfield(x, z)) { farm = wood = 0; col = [...AF_G]; mix(col, GRASS_B, ((Math.floor((x - AF.x) / 18) & 1) ? 0.25 : 0)); }
       }
       const o = (py * S + px) * 4; d[o] = col[0]; d[o + 1] = col[1]; d[o + 2] = col[2]; d[o + 3] = 255;
+      if (px % mk === 0 && py % mk === 0) { const k = ((py / mk) * MS + px / mk) * 4; mask[k] = farm * 255; mask[k + 1] = wood * 255; mask[k + 2] = 127.5 + 127.5 * perlin(x * 0.002, z * 0.002); mask[k + 3] = 127.5 + 127.5 * perlin(x * 0.002 + 9, z * 0.002); }
     }
     if (py % 128 === 127) { progress(outer ? 'Painting deserts, snowfields and islands…' : 'Painting fields and forests…', (outer ? 0.6 : 0.42) + (outer ? 0.12 : 0.18) * py / S); await nextFrame(); }
   }
   ctx.putImageData(img, 0, 0);
+  c.mask = dataTex(mask, MS, MS, { wrap: false });
   return c;
 }
 
-function makeDetailTexture() {
-  const S = 256, c = document.createElement('canvas'); c.width = c.height = S; const ctx = c.getContext('2d'); const img = ctx.createImageData(S, S);
-  const lattice = (p, seed) => { const a = new Float32Array(p * p); const r = mulberry32(seed); for (let i = 0; i < a.length; i++) a[i] = r(); return a; };
-  const oct = [8, 16, 32, 64].map((p, i) => ({ p, L: lattice(p, 77 + i) }));
-  const sample = (o, u, v) => { const x = u * o.p, y = v * o.p; const x0 = Math.floor(x), y0 = Math.floor(y); const tx = fade(x - x0), ty = fade(y - y0); const g = (i, j) => o.L[((j % o.p + o.p) % o.p) * o.p + ((i % o.p + o.p) % o.p)]; return lerp(lerp(g(x0, y0), g(x0 + 1, y0), tx), lerp(g(x0, y0 + 1), g(x0 + 1, y0 + 1), tx), ty); };
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const u = x / S, v = y / S;
-    const hi = sample(oct[3], u, v) * 0.6 + sample(oct[2], u, v) * 0.4;
-    const lo = sample(oct[0], u, v) * 0.6 + sample(oct[1], u, v) * 0.4;
-    const o = (y * S + x) * 4; img.data[o] = hi * 255; img.data[o + 1] = lo * 255; img.data[o + 2] = 128; img.data[o + 3] = 255;
-  }
-  ctx.putImageData(img, 0, 0);
-  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t;
+// a small RGBA data texture with mipmaps
+function dataTex(data, w, h, { srgb = false, wrap = true, mip = true, near = false } = {}) {
+  const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = wrap ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  t.magFilter = near ? THREE.NearestFilter : THREE.LinearFilter; t.minFilter = near ? THREE.NearestFilter : mip ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  t.generateMipmaps = mip && !near; t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.anisotropy = near ? 1 : BOOTQ.detail ? 4 : 2; t.needsUpdate = true; return t;
 }
+// Fractal noise that tiles: r fine grain, g broad patches, b and a the slope of the bumps (for lighting).
+const DETAIL = (() => {
+  const S = 512, data = new Uint8Array(S * S * 4), H = new Float32Array(S * S);
+  const oct = [8, 16, 32, 64, 128].map((p, i) => { const L = new Float32Array(p * p), r = mulberry32(77 + i); for (let k = 0; k < L.length; k++) L[k] = r(); return { p, L }; });
+  const sample = (o, u, v) => { const x = u * o.p, y = v * o.p, x0 = x | 0, y0 = y | 0, tx = fade(x - x0), ty = fade(y - y0), x1 = (x0 + 1) % o.p, y1 = (y0 + 1) % o.p, L = o.L, p = o.p; return lerp(lerp(L[y0 * p + x0], L[y0 * p + x1], tx), lerp(L[y1 * p + x0], L[y1 * p + x1], tx), ty); };
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const n = oct.map(o => sample(o, x / S, y / S)), k = y * S + x;
+    data[k * 4] = (n[4] * 0.45 + n[3] * 0.35 + n[2] * 0.2) * 255; data[k * 4 + 1] = (n[0] * 0.55 + n[1] * 0.45) * 255;
+    H[k] = n[0] * 4 + n[1] * 2.4 + n[2] * 1.4 + n[3] * 0.8 + n[4] * 0.4;
+  }
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const k = y * S + x, dx = H[y * S + (x + 1) % S] - H[y * S + (x + S - 1) % S], dy = H[((y + 1) % S) * S + x] - H[((y + S - 1) % S) * S + x];
+    data[k * 4 + 2] = clamp(127.5 - dx * 420, 0, 255); data[k * 4 + 3] = clamp(127.5 - dy * 420, 0, 255);
+  }
+  return dataTex(data, S, S);
+})();
+// A forest from above: packed tree crowns. r how bright each spot of the crown is (dark between the trees), g a tint for each tree, b and a the slope.
+const CANOPY_M = 104; // metres across one tile
+function canopyTexture() {
+  const S = 512, N = 15, data = new Uint8Array(S * S * 4), H = new Float32Array(S * S), T = new Float32Array(S * S), r = mulberry32(31), P = [];
+  for (let i = 0; i < N * N; i++) P.push([r() * 0.9, r() * 0.9, 0.55 + r() * 0.35, r(), 0.65 + r() * 0.35]);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const u = x / S * N, v = y / S * N, cx = u | 0, cy = v | 0; let h = 0, t = 0.5;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const q = P[((cy + j + N) % N) * N + (cx + i + N) % N], dx = u - cx - i - q[0], dy = v - cy - j - q[1], d2 = (dx * dx + dy * dy) / (q[2] * q[2]);
+      if (d2 < 1) { const hh = Math.sqrt(1 - d2) * q[4]; if (hh > h) { h = hh; t = q[3]; } }
+    }
+    H[y * S + x] = h; T[y * S + x] = t;
+  }
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const k = y * S + x, dx = H[y * S + (x + 1) % S] - H[y * S + (x + S - 1) % S], dy = H[((y + 1) % S) * S + x] - H[((y + S - 1) % S) * S + x];
+    data[k * 4] = clamp(H[k] * 1.05, 0, 1) ** 0.8 * 255; data[k * 4 + 1] = T[k] * 255; data[k * 4 + 2] = clamp(127.5 - dx * 900, 0, 255); data[k * 4 + 3] = clamp(127.5 - dy * 900, 0, 255);
+  }
+  return dataTex(data, S, S);
+}
+// Farmland: a bent grid of 240 x 170 m fields. fieldAt() is the same pattern the ground shader draws, so trees can stand in the hedges.
+const FIELD_W = 240, FIELD_D = 170, FIELD_NX = 290, FIELD_NZ = 408;
+const FIELDS = [[178, 160, 106], [114, 117, 72], [124, 98, 72], [86, 97, 57], [162, 148, 102], [136, 138, 80], [150, 128, 84], [102, 109, 66]];
+function fieldsTexture() {
+  const d = new Uint8Array(FIELD_NX * FIELD_NZ * 4);
+  for (let j = 0; j < FIELD_NZ; j++) for (let i = 0; i < FIELD_NX; i++) {
+    const h = hash2(i - FIELD_NX / 2, j - FIELD_NZ / 2), c = FIELDS[Math.floor(h * FIELDS.length)], k = (j * FIELD_NX + i) * 4;
+    d[k] = c[0]; d[k + 1] = c[1]; d[k + 2] = c[2]; d[k + 3] = ((h * FIELDS.length) % 1) * 255; // the spare digits of the hash: which way it is ploughed
+  }
+  return dataTex(d, FIELD_NX, FIELD_NZ, { srgb: true, near: true, wrap: false });
+}
+// Shadows on the ground that need no shadow map: clouds (a picture of them from above, shifted along the sun's rays) and soft
+// patches beside trees, houses and aircraft (see ShadowDecals).
+const SHADE = { uCloud: uniform(0.5), uDecal: uniform(0.5), tex: (() => { const t = dataTex(new Uint8Array(4), 1, 1, { wrap: false, mip: false }); return t; })() };
+const CLOUD_BASE = 1450;
+const cloudShade = (p, y) => {
+  const S = skyU.uSun, at = p.add(S.xz.div(max(S.y, 0.3)).mul(float(CLOUD_BASE).sub(y)));
+  return texture(SHADE.tex, at.div(OUT * 2).add(0.5)).r.mul(SHADE.uCloud).oneMinus();
+};
+// The ground. A painted map gives the lie of the land from afar; closer in the shader draws what the map is too coarse for: crisp
+// fields with hedges and plough lines, tree crowns, broken rock on the steep faces, grain in the grass, each with bumps that catch the sun.
+let CANOPY = null, FIELDTEX = null;
+function groundMaterial(map, mask, half) {
+  CANOPY = CANOPY || canopyTexture(); FIELDTEX = FIELDTEX || fieldsTexture();
+  const m = new THREE.MeshLambertNodeMaterial({ map }), fine = BOOTQ !== QUALITY.low, rich = BOOTQ.detail; // Medium and Low make do with fewer pictures
+  const P = positionWorld, p = P.xz, N = normalize(normalGeometry), fp = max(length(fwidth(p)), 0.001); // fp: metres per pixel
+  const M = texture(mask, p.div(half * 2).add(0.5));
+  const dA = texture(DETAIL, p.mul(1 / 61)), dB = texture(DETAIL, p.mul(1 / 540)), dC = fine ? texture(DETAIL, p.mul(1 / 11.3)) : dA, can = texture(CANOPY, p.div(CANOPY_M));
+  const side = fine ? texture(DETAIL, vec2(p.x.add(p.y).mul(1 / 90), P.y.mul(1 / 34))) : dA;
+  const near = smoothstep(9, 30, fp).oneMinus(), close = smoothstep(1.2, 4, fp).oneMinus();
+  // rock breaks through where it is steep, with a ragged edge; trees stand where the forest mask says, also with a ragged edge
+  const rock = smoothstep(0.075, 0.2, N.y.oneMinus().add(dB.g.sub(0.5).mul(0.08)).add(dA.r.sub(0.5).mul(0.07))).toVar();
+  const wood = smoothstep(0.35, 0.6, M.g.add(dA.g.sub(0.5).mul(0.55)).add(dB.r.sub(0.5).mul(0.4))).mul(rock.oneMinus()).toVar();
+  m.colorNode = Fn(() => {
+    const c = materialColor.rgb.toVar();
+    // fields
+    const w = p.add(M.ba.mul(2).sub(1).mul(110)), g = w.div(vec2(FIELD_W, FIELD_D)), id = floor(g), e = fract(g);
+    const F = texture(FIELDTEX, id.add(vec2(FIELD_NX / 2 + 0.5, FIELD_NZ / 2 + 0.5)).div(vec2(FIELD_NX, FIELD_NZ)));
+    const ex = tslMin(e.x, e.x.oneMinus()).mul(FIELD_W), ez = tslMin(e.y, e.y.oneMinus()).mul(FIELD_D), edge = tslMin(ex, ez);
+    const along = select(F.a.greaterThan(0.5), w.x, w.y), across = select(F.a.greaterThan(0.5), w.y, w.x);
+    const crop = F.rgb.mul(dB.g.mul(0.35).add(0.83)).toVar();
+    crop.mulAssign(sin(across.mul(6.2832 / 3.1)).mul(0.09).mul(smoothstep(0.5, 1.6, fp).oneMinus()).add(1)); // plough lines
+    crop.mulAssign(smoothstep(0.9, 0.97, cos(across.mul(6.2832 / 24))).mul(0.16).mul(smoothstep(2, 7, fp).oneMinus()).oneMinus()); // tractor tracks
+    if (rich) crop.mulAssign(texture(DETAIL, vec2(along.mul(1 / 260), across.mul(1 / 30))).g.mul(0.24).add(0.88)); // drilled rows ripen unevenly
+    const hedgeW = dA.r.mul(5).add(1.5), hedge = smoothstep(hedgeW, hedgeW.add(max(fp, 1.2)), edge).oneMinus();
+    const verge = smoothstep(5, 11, edge).oneMinus().mul(0.35);
+    crop.assign(mix(crop, vec3(0.105, 0.125, 0.045), verge)); crop.assign(mix(crop, vec3(0.03, 0.044, 0.017).mul(dC.r.mul(0.9).add(0.55)), hedge.mul(0.92)));
+    c.assign(mix(c, crop, smoothstep(0.4, 0.6, M.r).mul(near).mul(rock.oneMinus())));
+    // grass, moor, sand and snow: broad patches and fine grain
+    c.mulAssign(dB.g.mul(0.42).add(0.79).mul(dA.r.mul(0.5).add(0.75)));
+    c.mulAssign(mix(float(1), dC.r.mul(0.7).add(0.65), close));
+    // rock: layers and cracks
+    const strata = sin(P.y.mul(0.23).add(dB.r.mul(9)).add(side.g.mul(5))).mul(0.07).add(0.97);
+    c.assign(mix(c, mix(c, vec3(dot(c, vec3(0.3333))), 0.45).mul(side.r.mul(0.55).add(0.7)).mul(strata), rock));
+    // forest: dark gaps between lit crowns, each tree its own green
+    const leaf = mix(vec3(0.024, 0.042, 0.014), vec3(0.075, 0.088, 0.03), can.g).mul(can.r.mul(1.15).add(0.28)).mul(dB.g.mul(0.7).add(0.65));
+    const floorC = vec3(0.042, 0.048, 0.022).mul(dA.r.mul(0.9).add(0.55)).mul(dC.r.mul(0.8).add(0.6)); // under the real trees: shade, leaf litter and bracken
+    c.assign(mix(c, mix(floorC, leaf, smoothstep(160, 520, length(P.sub(cameraPosition)))), wood));
+    return vec4(c.mul(cloudShade(p, P.y)), 1);
+  })();
+  if (fine) {
+    // the slopes of the bumps, stronger on rock and tree crowns; the mipmaps flatten them with distance
+    const bump = dA.ba.sub(0.5).mul(mix(float(0.28), float(0.62), rock)).add(dB.ba.sub(0.5).mul(0.9)).add(dC.ba.sub(0.5).mul(close).mul(0.5)).mul(wood.oneMinus()).add(can.ba.sub(0.5).mul(wood).mul(2.2).mul(smoothstep(160, 520, length(P.sub(cameraPosition)))));
+    m.normalNode = transformNormalToView(normalize(vec3(N.x.add(bump.x), N.y, N.z.add(bump.y))));
+  }
+  return m;
+}
+// Soft shadows laid on the ground beside things that stand on it. Each is one square stretched away from the sun, so the whole
+// town and every nearby tree cost one draw. a = foot (x, y, z) and half-width; b = height, and the ground's slope in x and z.
+class ShadowDecals {
+  constructor(cap, soft = 1) {
+    this.max = cap; this.a = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage); this.b = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    const g = new THREE.InstancedBufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1], 3)); g.setIndex([0, 2, 1, 0, 3, 2]);
+    g.setAttribute('sa', this.a); g.setAttribute('sb', this.b); g.instanceCount = 1; this.g = g;
+    const A = attribute('sa', 'vec4'), B = attribute('sb', 'vec3'), S = skyU.uSun;
+    const m = new THREE.NodeMaterial(); Object.assign(m, { transparent: true, depthWrite: false, fog: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -8 });
+    m.positionNode = Fn(() => {
+      const dir = normalize(S.xz).negate(), cot = tslMin(length(S.xz).div(max(S.y, 0.05)), 2.6), L = B.x.mul(cot).mul(0.5);
+      const q = positionGeometry.xz, o = dir.mul(L.add(q.y.mul(L.add(A.w)))).add(vec2(dir.y, dir.x.negate()).mul(q.x.mul(A.w)));
+      return vec3(A.x.add(o.x), A.y.add(o.x.mul(B.y)).add(o.y.mul(B.z)).add(0.25), A.z.add(o.y));
+    })();
+    m.fragmentNode = Fn(() => {
+      const q = positionGeometry.xz, d = soft ? length(q) : max(abs(q.x), abs(q.y)), dist = length(positionWorld.sub(cameraPosition));
+      return vec4(0.01, 0.014, 0.02, smoothstep(soft ? 0.45 : 0.78, 1, d).oneMinus().mul(SHADE.uDecal).mul(smoothstep(1500, 5000, dist).oneMinus()));
+    })();
+    this.mesh = new THREE.Mesh(g, m); this.mesh.frustumCulled = false; this.mesh.renderOrder = -1; this.mesh.visible = false; this.n = 0; scene.add(this.mesh);
+  }
+  add(x, y, z, r, h, gx, gz) { if (this.n >= this.max) return; const i = this.n++; this.a.array.set([x, y, z, r], i * 4); this.b.array.set([h, gx, gz], i * 3); }
+  flush() { this.g.instanceCount = Math.max(1, this.n); this.mesh.visible = this.n > 0; this.a.needsUpdate = this.b.needsUpdate = true; }
+}
+const slopeAt = (x, z, d = 6) => [(groundH(x + d, z) - groundH(x - d, z)) / (2 * d), (groundH(x, z + d) - groundH(x, z - d)) / (2 * d)];
 
 const lam = (hex, extra = {}) => new THREE.MeshLambertNodeMaterial({ color: hex, ...extra });
 function addBox(w, h, d, mat, x, y, z, ry = 0, parent = scene) { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); m.rotation.y = ry; m.castShadow = true; m.receiveShadow = true; parent.add(m); return m; }
@@ -975,9 +1131,10 @@ function buildAirfield() {
   x.font = 'bold 44px Arial'; x.textAlign = 'center'; x.fillText('36', 64, 2048 - 90);
   x.save(); x.translate(64, 90); x.rotate(Math.PI); x.fillText('18', 0, 0); x.restore();
   const rt = new THREE.CanvasTexture(c); rt.colorSpace = THREE.SRGBColorSpace; rt.anisotropy = Math.min(8, renderer.getMaxAnisotropy());
-  const rw = new THREE.Mesh(new THREE.PlaneGeometry(AF.wid, AF.len).rotateX(-Math.PI / 2), new THREE.MeshLambertNodeMaterial({ map: rt, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+  const tarmac = (m) => { const w = positionWorld.xz; m.colorNode = materialColor.mul(vec4(vec3(texture(DETAIL, w.mul(1 / 5.3)).r.mul(0.5).add(0.76).mul(texture(DETAIL, w.mul(1 / 47)).g.mul(0.5).add(0.75))).mul(cloudShade(w, AF.h)), 1)); return m; };
+  const rw = new THREE.Mesh(new THREE.PlaneGeometry(AF.wid, AF.len).rotateX(-Math.PI / 2), tarmac(new THREE.MeshLambertNodeMaterial({ map: rt, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })));
   rw.position.set(AF.x, AF.h + 0.06, AF.z); rw.receiveShadow = true; scene.add(rw);
-  const apron = new THREE.Mesh(new THREE.PlaneGeometry(90, 260).rotateX(-Math.PI / 2), lam(0x8a877d, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+  const apron = new THREE.Mesh(new THREE.PlaneGeometry(90, 260).rotateX(-Math.PI / 2), tarmac(lam(0x8a877d, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })));
   apron.position.set(AF.x + 75, AF.h + 0.05, AF.z - 120); apron.receiveShadow = true; scene.add(apron);
   const taxi = new THREE.Mesh(new THREE.PlaneGeometry(40, 14).rotateX(-Math.PI / 2), apron.material); taxi.position.set(AF.x + 30, AF.h + 0.05, AF.z - 120); scene.add(taxi);
   // hangars
@@ -1007,6 +1164,7 @@ function buildAirfield() {
   }
 }
 
+const uNight = uniform(0); // lamplight in the windows after dark
 const WINDOWS = []; let LIGHTHOUSE = null; // house positions: lit windows at night
 function buildTown() {
   const walls = [], roofs = [];
@@ -1015,9 +1173,9 @@ function buildTown() {
   const add = (x, z, w, d, hgt, rot, wc, rc) => {
     const h = groundH(x, z); if (h < waterLevelAt(x, z) + 1.5) return false;
     const s = Math.abs(groundH(x + 8, z) - groundH(x - 8, z)) + Math.abs(groundH(x, z + 8) - groundH(x, z - 8)); if (s > 6) return false;
-    walls.push({ x, y: h - 1, z, w, d, h: hgt + 1, rot, c: wc }); WINDOWS.push([x, h + hgt * 0.45, z, Math.max(w, d) * 0.5]); roofs.push({ x, y: h + hgt, z, w: w * 1.08, d: d * 1.06, h: Math.min(w, d) * 0.45, rot, c: rc }); return true;
+    walls.push({ x, y: h - 1, z, w, d, h: hgt + 1, rot, c: wc, win: hgt < 7.9 && hgt > 3 ? 1 : 0 }); WINDOWS.push([x, h + hgt * 0.45, z, Math.max(w, d) * 0.5]); roofs.push({ x, y: h + hgt, z, w: w * 1.08, d: d * 1.06, h: Math.min(w, d) * 0.45, rot, c: rc }); return true;
   };
-  const WC = [0xe6dfcc, 0xd8c8a4, 0xa45f48, 0xb8b2a2, 0xe9e4d6], RC = [0xa44a32, 0x535860, 0x86412f, 0x9a5a3a];
+  const WC = [0xd8d1be, 0xc9ba98, 0x8a5b4a, 0xaaa496, 0xdad5c7], RC = [0x84503f, 0x51555b, 0x6f473c, 0x7d5a46];
   for (let i = -24; i <= 24; i++) for (let j = -24; j <= 24; j++) {
     if (i % 4 === 0 || j % 5 === 0) continue;
     const lx = i * 26 + (r() - 0.5) * 6, lz = j * 22 + (r() - 0.5) * 6; const dist = Math.hypot(lx, lz);
@@ -1034,21 +1192,34 @@ function buildTown() {
     const rot = r() * Math.PI;
     if (!add(x, z, 9, 13, 6, rot, WC[r() * WC.length | 0], RC[r() * RC.length | 0])) continue;
     const bx = x + Math.cos(rot) * 24, bz = z - Math.sin(rot) * 24;
-    add(bx, bz, 13, 22, 8, rot, 0x8c3a2c, 0x4a4a46);
+    add(bx, bz, 13, 22, 8, rot, 0x6f4036, 0x4a4a46);
     add(x - Math.sin(rot) * 18, z - Math.cos(rot) * 18, 4, 5, 2.6, rot, 0x9a8a6a, 0x5a5048);
     farms++;
   }
   const wallGeo = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
   const sh = new THREE.Shape(); sh.moveTo(-0.5, 0); sh.lineTo(0.5, 0); sh.lineTo(0, 1); sh.lineTo(-0.5, 0);
   const roofGeo = new THREE.ExtrudeGeometry(sh, { depth: 1, bevelEnabled: false }).translate(0, 0, -0.5);
-  const mk = (geo, list, scaleFn) => {
-    const im = new THREE.InstancedMesh(geo, new THREE.MeshLambertNodeMaterial({ color: 0xffffff }), list.length);
+  // walls have rows of windows (some lit at night), grubby feet and, like the roofs, weathering
+  const D = attribute('dim', 'vec4'), wallMat = new THREE.MeshLambertNodeMaterial(), roofMat = new THREE.MeshLambertNodeMaterial();
+  const face = abs(normalGeometry.x).greaterThan(0.5), across = select(face, positionGeometry.z.mul(D.z), positionGeometry.x.mul(D.x)), upw = positionGeometry.y.mul(D.y).sub(1);
+  const wc = vec2(across.div(2.3), upw.div(2.7)), wq = abs(fract(wc).sub(vec2(0.5, 0.56))), wfp = length(fwidth(vec2(across, upw)));
+  const pane = smoothstep(0.17, 0.2, wq.x).oneMinus().mul(smoothstep(0.24, 0.27, wq.y).oneMinus()).mul(step(0.1, upw)).mul(D.w.greaterThan(0).select(1, 0)).mul(smoothstep(0.5, 1.8, wfp).oneMinus().mul(0.85).add(0.15));
+  const shadeH = cloudShade(positionWorld.xz, positionWorld.y), wear = texture(DETAIL, vec2(positionWorld.x.add(positionWorld.z), positionWorld.y).mul(1 / 17)).r.mul(0.35).add(0.82);
+  wallMat.colorNode = mix(vec3(wear.mul(smoothstep(-0.5, 2.2, upw).mul(0.35).add(0.65))), vec3(0.09, 0.1, 0.11), pane).mul(shadeH);
+  wallMat.emissiveNode = vec3(1, 0.62, 0.26).mul(pane).mul(smoothstep(0.55, 0.6, fract(sin(floor(wc.x).mul(12.9).add(floor(wc.y).mul(78.2)).add(D.w.mul(37.7))).mul(43758.5)))).mul(uNight).mul(1.7);
+  roofMat.colorNode = vec3(texture(DETAIL, positionWorld.xz.mul(1 / 9)).r.mul(0.6).add(0.68)).mul(sin(positionGeometry.y.mul(44)).mul(0.07).add(0.97)).mul(shadeH);
+  const mk = (geo, list, scaleFn, mat) => {
+    geo.setAttribute('dim', new THREE.InstancedBufferAttribute(new Float32Array(list.flatMap((b, i) => [b.w, b.h, b.d, b.win ? 1 + i % 97 : 0])), 4));
+    const im = new THREE.InstancedMesh(geo, mat, list.length);
     const m = new THREE.Matrix4(), q = new Q4(), s = new V3(), p = new V3(), col = new THREE.Color(), up = new V3(0, 1, 0);
     list.forEach((b, i) => { p.set(b.x, b.y, b.z); q.setFromAxisAngle(up, b.rot); scaleFn(b, s); m.compose(p, q, s); im.setMatrixAt(i, m); im.setColorAt(i, col.set(b.c)); });
     im.castShadow = true; im.receiveShadow = true; scene.add(im);
   };
-  mk(wallGeo, walls, (b, s) => s.set(b.w, b.h, b.d));
-  mk(roofGeo, roofs, (b, s) => s.set(b.w, b.h, b.d));
+  mk(wallGeo, walls, (b, s) => s.set(b.w, b.h, b.d), wallMat);
+  mk(roofGeo, roofs, (b, s) => s.set(b.w, b.h, b.d), roofMat);
+  const shadows = new ShadowDecals(walls.length, 0);
+  for (const b of walls) { const [gx, gz] = slopeAt(b.x, b.z); shadows.add(b.x, b.y + 1, b.z, (b.w + b.d) * 0.29, b.h + Math.min(b.w, b.d) * 0.25, gx, gz); }
+  shadows.flush();
   // church
   const ch = { x: TOWN.x + 40, z: TOWN.z + 30 }; const chh = groundH(ch.x, ch.z);
   addBox(6, 26, 6, lam(0xbdb5a0), ch.x, chh + 13, ch.z, ang);
@@ -1085,73 +1256,142 @@ function mergeColored(parts) {
   m.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); m.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3)); m.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   return m;
 }
-function buildTrees(count) {
-  const r = mulberry32(99); const list = [];
-  for (let a = 0; a < count * 12 && list.length < count; a++) {
-    const x = (r() * 2 - 1) * 13800, z = (r() * 2 - 1) * 13800;
-    const h = groundH(x, z); if (h < 6 || h > 640) continue;
-    const f = forestN(x, z), lone = f < 0.09 && h < 220 && r() < 0.03;
-    if (!lone && f < 0.09 + r() * 0.1) continue;
-    if (Math.abs(groundH(x + 10, z) - h) + Math.abs(groundH(x, z + 10) - h) > 7) continue;
-    if (Math.abs(x - AF.x) < 260 && Math.abs(z - AF.z) < 1100) continue;
-    if (Math.hypot(x - TOWN.x, z - TOWN.z) < 700 || Math.abs(z - riverZ(x)) < riverW(x) * 2) continue;
-    if (h < waterLevelAt(x, z) + 1) continue;
-    list.push({ x, z, h, s: (lone ? 1.1 : 0.7) + r() * 0.8, con: !lone && r() < 0.25 + smooth(80, 400, h) * 0.6, c: r() });
+// Woods and hedgerows. The ground shader paints the forests as far as you can see; round the camera real trees stand in them,
+// planted in 200 m squares as you fly and always the same ones in the same place. The nearest are drawn in full with a shadow,
+// the rest as simple shapes. Kinds: 0 fir, 1 broadleaf, 2 snowy fir, 3 palm.
+const TC = 200, WOODS = { cells: new Map(), queue: [], cx: 1e9, cz: 1e9, meshes: [], clear: [], ready: false };
+function treeCell(ix, iz) {
+  const r = mulberry32(Math.imul(ix, 73856093) ^ Math.imul(iz, 19349663)), out = [], x0 = ix * TC, z0 = iz * TC, dense = BOOTQ.detail ? 1 : settings.quality === 'low' ? 0.45 : 0.7;
+  const plant = (x, z, kind, s) => {
+    const h = groundH(x, z); if (h < waterLevelAt(x, z) + 1.6) return;
+    const [gx, gz] = slopeAt(x, z); if (Math.abs(gx) + Math.abs(gz) > 0.65) return;
+    if (Math.abs(x - AF.x) < 260 && Math.abs(z - AF.z) < 1100) return;
+    if (Math.hypot(x - TOWN.x, z - TOWN.z) < 700 || Math.abs(z - riverZ(x)) < riverW(x) * 1.9 || (Math.abs(z - riverZ(x) - 135) < 18 && x > -10100 && x < TOWN.x - 500)) return;
+    for (const c of WOODS.clear) if (Math.abs(x - c[0]) < c[2] && Math.abs(z - c[1]) < c[2]) return;
+    out.push(kind, x, h - 0.5, z, s, r(), gx, gz);
+  };
+  const xm = x0 + TC / 2, zm = z0 + TC / 2, ta = tArc(zm), td = tDes(zm), inland = coastX(zm) - xm;
+  if (inland < -2000) { // the islands
+    if (groundH(xm, zm) > -20) for (let i = 0; i < 26 * dense; i++) { const x = x0 + r() * TC, z = z0 + r() * TC; plant(x, z, zm > -12000 ? 3 : ta > 0.4 ? 2 : 0, 0.7 + r() * 0.6); }
+  } else if (td > 0.5) { if (inland < 700) for (let i = 0; i < 6; i++) plant(x0 + r() * TC, z0 + r() * TC, 3, 0.7 + r() * 0.6); }
+  else {
+    const n = 230 * dense, snowLine = lerp(1150, 120, ta);
+    for (let i = 0; i < n; i++) {
+      const x = x0 + r() * TC, z = z0 + r() * TC, f = forestN(x, z), k = r(), s = 0.65 + r() * 0.6;
+      if (f < 0.075 + k * 0.05) { if (k < 0.012 && ta < 0.3) plant(x, z, 1, 0.9 + s * 0.4); continue; } // open ground: the odd lone tree
+      const h = groundH(x, z); if (h > 620 + tAlp(x) * 300) continue;
+      plant(x, z, ta > 0.35 && h > snowLine - 60 ? 2 : r() < 0.25 + smooth(80, 400, h) * 0.6 + ta ? 0 : 1, s);
+    }
+    // trees along the hedges, on the same bent grid the shader draws
+    if (Math.max(ta, td) < 0.5 && inland > 300) {
+      const hedge = (wx, wz) => {
+        if (r() > 0.5 * dense + 0.1) return;
+        let x = wx, z = wz; for (let k = 0; k < 3; k++) { const a = 110 * perlin(x * 0.002, z * 0.002), b = 110 * perlin(x * 0.002 + 9, z * 0.002); x = wx - a; z = wz - b; }
+        if (x < x0 || x >= x0 + TC || z < z0 || z >= z0 + TC || groundH(x, z) > 170 || forestN(x, z) > 0.08 || fbm(x * 0.00035 + 20, z * 0.00035, 2) < -0.11) return;
+        plant(x + (r() - 0.5) * 3, z + (r() - 0.5) * 3, 1, 0.55 + r() * 0.75);
+      };
+      for (let i = Math.ceil((x0 - 110) / FIELD_W); i * FIELD_W < x0 + TC + 110; i++) for (let w = z0 - 110; w < z0 + TC + 110; w += 15) hedge(i * FIELD_W, w + r() * 9);
+      for (let i = Math.ceil((z0 - 110) / FIELD_D); i * FIELD_D < z0 + TC + 110; i++) for (let w = x0 - 110; w < x0 + TC + 110; w += 15) hedge(w + r() * 9, i * FIELD_D);
+    }
   }
-  const hi = BOOTQ.detail;
-  const TR = [0.09, 0.06, 0.04];
-  const con = mergeColored([
-    [new THREE.CylinderGeometry(0.22, 0.3, 3, 5).translate(0, 1.5, 0), TR],
-    [new THREE.ConeGeometry(3.3, 6.5, 7).translate(0, 5.2, 0), [0.05, 0.12, 0.05]],
-    [new THREE.ConeGeometry(2.6, 5.5, 7).translate(0, 8.2, 0), [0.06, 0.135, 0.055]],
-    ...(hi ? [[new THREE.ConeGeometry(1.7, 4.2, 6).translate(0, 10.8, 0), [0.07, 0.15, 0.06]]] : []),
-  ]);
-  const dec = mergeColored([
-    [new THREE.CylinderGeometry(0.25, 0.35, 3.6, 5).translate(0, 1.8, 0), TR],
-    [new THREE.IcosahedronGeometry(3.4, 0).translate(0, 6.0, 0), [0.11, 0.21, 0.06]],
-    [new THREE.IcosahedronGeometry(2.7, 0).translate(1.7, 5.2, 0.9), [0.14, 0.25, 0.07]],
-    ...(hi ? [[new THREE.IcosahedronGeometry(2.5, 0).translate(-1.5, 5.6, -1.0), [0.13, 0.24, 0.065]], [new THREE.IcosahedronGeometry(2.2, 0).translate(0.2, 7.9, -0.4), [0.15, 0.27, 0.075]]] : []),
-  ]);
-  for (const [geo, sel] of [[con, true], [dec, false]]) {
-    const items = list.filter(t => t.con === sel); if (!items.length) continue;
-    const im = new THREE.InstancedMesh(geo, new THREE.MeshLambertNodeMaterial({ vertexColors: true }), items.length);
-    const m = new THREE.Matrix4(), q = new Q4(), sc = new V3(), p = new V3(), c = new THREE.Color(), up = new V3(0, 1, 0);
-    items.forEach((t, i) => {
-      p.set(t.x, t.h - 0.6, t.z); q.setFromAxisAngle(up, t.c * 6.28); sc.set(t.s, t.s * (0.85 + t.c * 0.35), t.s); m.compose(p, q, sc); im.setMatrixAt(i, m);
-      const b = 0.85 + t.c * 0.45; im.setColorAt(i, c.setRGB(b * (0.92 + t.c * 0.16), b, b * 0.9));
-    });
-    im.castShadow = BOOTQ.shadows; im.receiveShadow = false; scene.add(im);
+  return new Float32Array(out);
+}
+// a leafy ball: lumpy, darker underneath, with normals that point out from the middle of the crown so it shades as one soft mass
+function crownGeo(detail, r, x, y, z, c, seed) {
+  const g = new THREE.IcosahedronGeometry(1, detail), P = g.attributes.position, rn = (a, b, d) => hash2(Math.round(a * 50) + seed * 31, Math.round(b * 50) * 7 + Math.round(d * 50) * 113);
+  for (let i = 0; i < P.count; i++) { const a = P.getX(i), b = P.getY(i), d = P.getZ(i), k = r * (0.8 + 0.38 * rn(a, b, d)); P.setXYZ(i, a * k + x, b * k * 0.86 + y, d * k + z); }
+  return [g, c, true];
+}
+function treeGeo(parts, cy) {
+  const pos = [], nor = [], col = [];
+  for (const [geo, c, soft] of parts) {
+    const g = geo.index ? geo.toNonIndexed() : geo; g.computeVertexNormals(); const P = g.attributes.position, N = g.attributes.normal, v = new V3(), n = new V3();
+    for (let i = 0; i < P.count; i++) {
+      v.fromBufferAttribute(P, i); n.fromBufferAttribute(N, i);
+      if (soft) n.multiplyScalar(0.5).add(_tw.set(v.x, (v.y - cy) * 1.1, v.z).normalize()).normalize();
+      const k = soft ? 0.5 + 0.62 * smooth(cy - 5, cy + 4, v.y) : 1; // little light reaches the underside
+      pos.push(v.x, v.y, v.z); nor.push(n.x, n.y, n.z); col.push(c[0] * k, c[1] * k, c[2] * k);
+    }
   }
+  const m = new THREE.InstancedBufferGeometry();
+  m.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); m.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3)); m.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); return m;
+}
+const _tw = new V3();
+function buildTrees(Q) {
+  const TR = [0.06, 0.045, 0.032], cone = (r, h, y, c, n = 7) => [new THREE.ConeGeometry(r, h, n, 1, true).translate(0, y, 0), c, true], hi = Q.detail;
+  const F0 = [0.022, 0.04, 0.02], F1 = [0.028, 0.048, 0.023], F2 = [0.034, 0.056, 0.026], L0 = [0.05, 0.072, 0.022], L1 = [0.06, 0.082, 0.026], L2 = [0.068, 0.088, 0.03], W = [0.62, 0.66, 0.72];
+  const trunk = (h, r = 0.3) => [new THREE.CylinderGeometry(r * 0.7, r, h, 5, 1, true).translate(0, h / 2, 0), TR];
+  const fronds = []; for (let i = 0; i < 9; i++) { const a = i / 9 * 6.283, dr = 0.25 + (i % 3) * 0.28; fronds.push([new THREE.ConeGeometry(0.55, 4.6, 3).scale(1, 1, 0.18).rotateZ(-Math.PI / 2 - dr).translate(2.0, -0.4 * dr * 2, 0).rotateY(a).translate(0, 9.3, 0), [0.055 + (i % 2) * 0.02, 0.1, 0.03]]); }
+  const palmT = [new THREE.CylinderGeometry(0.16, 0.3, 9.4, 5, 1, true).translate(0, 4.7, 0), [0.16, 0.12, 0.08]];
+  const full = [
+    treeGeo([trunk(3), cone(3.0, 4.2, 3.6, F0, 9), cone(2.5, 3.8, 5.7, F1, 9), cone(1.9, 3.4, 7.8, F1, 8), cone(1.2, 3.0, 9.9, F2, 7)], 5),
+    treeGeo([trunk(4, 0.4), crownGeo(1, 3.5, 0, 6.4, 0, L1, 1), crownGeo(1, 2.6, 2.1, 5.2, 0.9, L0, 2), crownGeo(1, 2.5, -1.7, 5.5, -1.3, L0, 3), ...(hi ? [crownGeo(1, 2.2, -0.6, 5.0, 2.2, L1, 4), crownGeo(1, 2.1, 0.5, 8.4, -0.5, L2, 5)] : [])], 6),
+    treeGeo([trunk(3), cone(3.0, 4.2, 3.6, F0, 9), cone(2.6, 2.6, 5.4, W, 9), cone(1.9, 3.4, 7.4, F1, 8), cone(1.5, 2.8, 9.3, W, 7)], 5),
+    treeGeo([palmT, ...fronds], 9),
+  ];
+  const plain = [
+    treeGeo([cone(2.9, 6, 4.2, F0, 5), cone(1.9, 5, 8.2, F1, 5)], 5),
+    treeGeo([crownGeo(0, 3.8, 0.2, 6.0, 0, L1, 1), crownGeo(0, 2.6, 1.6, 4.9, 1.2, L0, 7)], 6),
+    treeGeo([cone(2.9, 6, 4.2, F0, 5), cone(1.8, 5, 8.4, W, 5)], 5),
+    treeGeo([[new THREE.CylinderGeometry(0.2, 0.3, 9, 3, 1, true).translate(0, 4.5, 0), [0.16, 0.12, 0.08]], cone(3.2, 1.8, 9.2, [0.06, 0.1, 0.03], 6)], 9),
+  ];
+  // instance data: ta = x, y, z, size; tb = turn, tint
+  const mat = new THREE.MeshLambertNodeMaterial({ side: THREE.DoubleSide }), A = attribute('ta', 'vec4'), B = attribute('tb', 'vec2');
+  const turn = (v) => { const c = cos(B.x), s = sin(B.x); return vec3(v.x.mul(c).add(v.z.mul(s)), v.y, v.z.mul(c).sub(v.x.mul(s))); };
+  mat.positionNode = turn(positionGeometry).mul(vec3(A.w, A.w.mul(B.y.mul(0.35).add(0.85)), A.w)).add(A.xyz);
+  mat.normalNode = transformNormalToView(normalize(turn(normalGeometry)));
+  const vP = vertexStage(A.xz);
+  mat.colorNode = attribute('color', 'vec3').mul(mix(vec3(0.68, 0.78, 0.74), vec3(1.2, 1.1, 0.95), B.y)).mul(cloudShade(vP, float(100)));
+  // close up, light and dark clumps of leaves, and ragged edges where the crown curves away
+  const near = mat.clone(), wp = positionWorld, l1 = texture(DETAIL, vec2(wp.x.add(wp.y.mul(0.7)), wp.z.add(wp.y.mul(0.9))).mul(1 / 13)).r, l2 = texture(DETAIL, vec2(wp.x.sub(wp.z), wp.y.mul(1.2).add(wp.x.mul(0.3))).mul(1 / 19)).r;
+  const clump = l1.add(l2).mul(0.5);
+  near.positionNode = mat.positionNode; near.normalNode = mat.normalNode; near.colorNode = mat.colorNode.mul(smoothstep(0.36, 0.66, clump).mul(1.25).add(0.4));
+  near.maskNode = abs(dot(normalize(cross(dFdx(wp), dFdy(wp))), normalize(cameraPosition.sub(wp)))).greaterThan(clump.sub(0.34).mul(1.35));
+  const mk = (geo, max, shadow) => {
+    const a = new THREE.InstancedBufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage), b = new THREE.InstancedBufferAttribute(new Float32Array(max * 2), 2).setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('ta', a); geo.setAttribute('tb', b); geo.instanceCount = 1;
+    const mesh = new THREE.Mesh(geo, max === Q.treeN ? near : mat); mesh.frustumCulled = false; mesh.visible = false; mesh.castShadow = shadow; scene.add(mesh); return { mesh, geo, a, b, max, n: 0 };
+  };
+  WOODS.full = full.map(g => mk(g, Q.treeN, Q.shadows)); WOODS.plain = plain.map(g => mk(g, Q.trees, false)); WOODS.shade = new ShadowDecals(Q.treeN * 2);
+  // keep the railway, the depot with its track and the gunnery range clear
+  const [gx, gz] = findFlat(coastX(-5200) - 3300, -5200, 260), [rx, rz] = findFlat(AF.x - 4200, AF.z + 600, 220);
+  WOODS.clear.push([gx, gz, 200], [rx, rz, 130], [rx, rz - 420, 130]);
+  for (let i = 0; i <= 30; i++) { const t = i / 30; WOODS.clear.push([lerp(gx - 1700, gx - 120, t) + Math.sin(t * 7) * 60, lerp(gz + 1000, gz + 160, t), 34]); }
+  WOODS.ready = true;
+}
+// Plant what has come into range, a few squares a frame, then hand the GPU the trees nearest first.
+function updateTrees(all = false) {
+  if (!WOODS.ready) return;
+  const Q = BOOTQ, R = Math.ceil(Q.treeR / TC), cx = Math.floor(camera.position.x / TC), cz = Math.floor(camera.position.z / TC), W = WOODS;
+  if (cx !== W.cx || cz !== W.cz) {
+    W.cx = cx; W.cz = cz; W.dirty = true; W.queue.length = 0; W.want = [];
+    for (let j = -R; j <= R; j++) for (let i = -R; i <= R; i++) { const d = Math.hypot(i, j); if (d <= R + 0.3) W.want.push([d, cx + i, cz + j]); }
+    W.want.sort((a, b) => a[0] - b[0]);
+    for (const [, i, j] of W.want) if (!W.cells.has(i + ',' + j)) W.queue.push([i, j]);
+    if (W.cells.size > 1400) for (const k of W.cells.keys()) { const [i, j] = k.split(',').map(Number); if (Math.hypot(i - cx, j - cz) > R * 2) W.cells.delete(k); }
+  }
+  const t0 = performance.now(); let did = 0;
+  while (W.queue.length && (all || performance.now() - t0 < 2)) { const [i, j] = W.queue.shift(); W.cells.set(i + ',' + j, treeCell(i, j)); did++; }
+  if (!W.dirty || (W.queue.length && !all)) return; // redraw once every new square is planted
+  W.dirty = false;
+  for (const g of W.full) g.n = 0; for (const g of W.plain) g.n = 0; W.shade.n = 0; let total = 0;
+  for (const [d, i, j] of W.want) {
+    const c = W.cells.get(i + ',' + j); if (!c) continue;
+    const skip = d < 3.2 ? 8 : d < 5.5 ? 16 : 24; // thinner with distance: the painted forest fills in
+    for (let k = 0; k < c.length && total < Q.trees; k += skip) {
+      const f = d < 2.6 && W.full[c[k]].n < Q.treeN, g = (f ? W.full : W.plain)[c[k]], n = g.n++; total++;
+      g.a.array[n * 4] = c[k + 1]; g.a.array[n * 4 + 1] = c[k + 2]; g.a.array[n * 4 + 2] = c[k + 3]; g.a.array[n * 4 + 3] = c[k + 4]; g.b.array[n * 2] = c[k + 5] * 6.283; g.b.array[n * 2 + 1] = (c[k + 5] * 7) % 1;
+      if (f) W.shade.add(c[k + 1], c[k + 2] + 0.5, c[k + 3], c[k + 4] * 3.4, c[k + 4] * 8, c[k + 6], c[k + 7]);
+    }
+  }
+  for (const g of [...W.full, ...W.plain]) { g.mesh.visible = g.n > 0; if (!g.n) continue; g.geo.instanceCount = g.n; g.a.clearUpdateRanges(); g.a.addUpdateRange(0, g.n * 4); g.b.clearUpdateRanges(); g.b.addUpdateRange(0, g.n * 2); g.a.needsUpdate = g.b.needsUpdate = true; }
+  W.shade.flush();
 }
 
-// The world beyond the core: forests and snowy firs, palms on the islands and the desert coast, sea ice in the far
+// The world beyond the core: sea ice in the far
 // north, and two outposts (a desert village and an arctic station).
-function buildOuterWorld(count) {
-  const r = mulberry32(2024), fir = [], snowy = [], palm = [];
-  for (let a = 0; a < count * 14 && fir.length + snowy.length + palm.length < count; a++) {
-    const x = (r() * 2 - 1) * (OUT - 2500), z = (r() * 2 - 1) * (OUT - 2500);
-    if (Math.abs(x) < HALF - 300 && Math.abs(z) < HALF - 300) continue;
-    const h = groundH(x, z), wl = waterLevelAt(x, z); if (h < wl + 1.5) continue;
-    if (Math.abs(groundH(x + 12, z) - h) + Math.abs(groundH(x, z + 12) - h) > 9) continue;
-    const ta = tArc(z), td = tDes(z), inland = coastX(z) - x, f = forestN(x, z), t = { x, z, h, s: 0.7 + r() * 0.8, c: r() };
-    if (inland < -2000) { if (z > -12000 && r() < 0.8) palm.push(t); else if (z <= -12000 && f > 0.05) fir.push(t); }
-    else if (td > 0.5) { if (inland < 700 && r() < 0.35) palm.push(t); }
-    else if (ta > 0.4) { if (f > 0.1 && h < lerp(1150, 120, ta) + 200) snowy.push(t); }
-    else if (f > 0.1 && h < 900) fir.push(t);
-  }
-  const TR = [0.09, 0.06, 0.04];
-  const firGeo = mergeColored([[new THREE.CylinderGeometry(0.22, 0.3, 3, 5).translate(0, 1.5, 0), TR], [new THREE.ConeGeometry(3.1, 7, 7).translate(0, 5.5, 0), [0.045, 0.1, 0.05]], [new THREE.ConeGeometry(2.3, 5.5, 7).translate(0, 8.6, 0), [0.05, 0.115, 0.055]]]);
-  const snowGeo = mergeColored([[new THREE.CylinderGeometry(0.22, 0.3, 3, 5).translate(0, 1.5, 0), TR], [new THREE.ConeGeometry(3.1, 7, 7).translate(0, 5.5, 0), [0.06, 0.1, 0.07]], [new THREE.ConeGeometry(2.4, 3.2, 7).translate(0, 7.6, 0), [0.85, 0.88, 0.9]], [new THREE.ConeGeometry(1.6, 3.6, 6).translate(0, 10, 0), [0.9, 0.92, 0.95]]]);
-  const fronds = [];
-  for (let i = 0; i < 6; i++) { const a = i / 6 * 6.283; fronds.push([new THREE.ConeGeometry(0.7, 4.4, 4).scale(1, 1, 0.25).rotateZ(-Math.PI / 2 + 0.35).translate(2.0, 0, 0).rotateY(a).translate(0, 9.3, 0), [0.1 + (i % 2) * 0.03, 0.3, 0.08]]); }
-  const palmGeo = mergeColored([[new THREE.CylinderGeometry(0.18, 0.32, 9.4, 6).translate(0, 4.7, 0).rotateZ(0.12), [0.32, 0.24, 0.15]], ...fronds]);
-  const m = new THREE.Matrix4(), q = new Q4(), sc = new V3(), p = new V3(), cc = new THREE.Color(), up = new V3(0, 1, 0);
-  for (const [geo, items] of [[firGeo, fir], [snowGeo, snowy], [palmGeo, palm]]) {
-    if (!items.length) continue;
-    const im = new THREE.InstancedMesh(geo, new THREE.MeshLambertNodeMaterial({ vertexColors: true }), items.length);
-    items.forEach((t, i) => { p.set(t.x, t.h - 0.6, t.z); q.setFromAxisAngle(up, t.c * 6.28); sc.set(t.s, t.s * (0.85 + t.c * 0.35), t.s); m.compose(p, q, sc); im.setMatrixAt(i, m); const b = 0.85 + t.c * 0.4; im.setColorAt(i, cc.setRGB(b, b, b)); });
-    im.castShadow = BOOTQ.shadows; scene.add(im);
-  }
+function buildOuterWorld() {
+  const r = mulberry32(2024), m = new THREE.Matrix4(), q = new Q4(), sc = new V3(), p = new V3(), up = new V3(0, 1, 0);
   // sea ice in the far north: floes, packed tighter toward the shore
   const floes = [];
   for (let a = 0; a < 4000 && floes.length < 260; a++) {
@@ -1180,44 +1420,97 @@ function buildOuterWorld(count) {
   outpost(24500, 'desert'); outpost(-24500, 'arctic');
 }
 const cloudCenters = [];
-const CLOUD_MATS = [];
+// Clouds: heaped cumulus made of soft puffs, all in one draw. Each puff is a picture of a lumpy ball that stores which way its
+// surface faces, so the sun lights the side it is on, the bases are in shade and thin edges glow when the sun is behind them.
+const cloudU = { uLit: uniform(new THREE.Color(1, 1, 1)), uShade: uniform(new THREE.Color(0.5, 0.5, 0.5)) };
+let CLOUDS = null;
+let PUFFS = null;
+function puffTexture() {
+  if (PUFFS) return PUFFS;
+  const T = 256, S = T * 2, data = new Uint8Array(S * S * 4), N = 34;
+  for (let q = 0; q < 4; q++) {
+    const r = mulberry32(300 + q * 17), B = [], H = new Float32Array(T * T), D = new Float32Array(T * T), ox = (q & 1) * T, oy = (q >> 1) * T;
+    for (let i = 0; i < N; i++) { const a = r() * 6.283, d = Math.sqrt(r()) * 0.5, k = 0.15 + r() * 0.2 * (1.25 - d); B.push([Math.cos(a) * d, Math.sin(a) * d * 0.86, k, (r() - 0.3) * 0.3 * (1 - d)]); }
+    for (let y = 0; y < T; y++) for (let x = 0; x < T; x++) {
+      const nx = perlin(x * 0.045 + q * 9, y * 0.045) * 0.06 + perlin(x * 0.11, y * 0.11 + q * 5) * 0.035, ny = perlin(x * 0.045 + 31, y * 0.045 + q * 7) * 0.06 + perlin(x * 0.11 + 13, y * 0.11) * 0.035;
+      const u = (x + 0.5) / T * 2 - 1 + nx, v = (y + 0.5) / T * 2 - 1 + ny; let h = 0, w = 0, den = 0;
+      for (const b of B) { const dx = u - b[0], dy = v - b[1], d2 = (dx * dx + dy * dy) / (b[2] * b[2]); if (d2 < 2.4) { const g = Math.exp(-d2 * 1.7), z = b[3] + b[2] * Math.sqrt(Math.max(0, 1 - Math.min(d2, 1))); h += z * g * g; w += g * g; den += g; } }
+      H[y * T + x] = w > 0 ? h / w * Math.min(1, den) : 0; D[y * T + x] = den * (0.82 + 0.5 * perlin(x * 0.07 + 50, y * 0.07 + q * 3));
+    }
+    for (let y = 0; y < T; y++) for (let x = 0; x < T; x++) {
+      const k = y * T + x, o = ((y + oy) * S + x + ox) * 4, e = Math.min(x, y, T - 1 - x, T - 1 - y) / 14, d = D[k];
+      const gx = (H[y * T + Math.min(T - 1, x + 2)] - H[y * T + Math.max(0, x - 2)]) * T / 8, gy = (H[Math.min(T - 1, y + 2) * T + x] - H[Math.max(0, y - 2) * T + x]) * T / 8;
+      const bx = (x / T * 2 - 1) * 1.1 - gx * 0.75, by = (y / T * 2 - 1) * 1.1 - gy * 0.75, l = Math.hypot(bx, by, 0.75); // the puff's own roundness plus its lumps
+      data[o] = 127.5 + 127.5 * bx / l; data[o + 1] = 127.5 + 127.5 * by / l; data[o + 2] = clamp(d / 3.2, 0, 1) * 255; data[o + 3] = smooth(0.12, 1.15, d) * clamp(e, 0, 1) * 255;
+    }
+  }
+  return (PUFFS = dataTex(data, S, S, { wrap: false }));
+}
 function buildClouds(n) {
-  const mkTex = (seed) => {
-    const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d'); const r = mulberry32(seed);
-    for (let i = 0; i < 26; i++) {
-      const a = r() * 6.28, d = r() * 34, cx = 64 + Math.cos(a) * d, cy = 64 + Math.sin(a) * d * 0.7, rad = 18 + r() * 26;
-      const g = x.createRadialGradient(cx, cy, 0, cx, cy, rad); g.addColorStop(0, 'rgba(255,255,255,0.55)'); g.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = g; x.fillRect(0, 0, 128, 128);
-    }
-    x.globalCompositeOperation = 'source-atop';
-    const gr = x.createLinearGradient(0, 34, 0, 108); gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(1, 'rgba(112,124,142,0.62)'); x.fillStyle = gr; x.fillRect(0, 0, 128, 128);
-    x.globalCompositeOperation = 'source-over';
-    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
-  };
-  const texs = [mkTex(3), mkTex(5), mkTex(8)];
-  const mats = [];
-  for (const t of texs) for (const col of [0xffffff, 0xd7dde3, 0xb9c2cc]) { const m = new THREE.SpriteNodeMaterial({ map: t, color: col, transparent: true, depthWrite: false, fog: true, opacity: 0.92 }); m.userData.base = new THREE.Color(col); mats.push(m); CLOUD_MATS.push(m); }
-  const r = mulberry32(21);
-  for (let i = 0; i < n; i++) {
-    const cx = (r() * 2 - 1) * 14000, cz = (r() * 2 - 1) * 14000, cy = 1350 + r() * 650;
-    if (Math.hypot(cx - AF.x, cz - (AF.z + 600)) < 1200) continue;
-    const k = (BOOTQ.detail ? 8 : 5) + (r() * 8 | 0), ti = r() * 3 | 0; let rad = 0;
+  const r = mulberry32(21), puffs = [], per = BOOTQ.puffs;
+  const heap = (cx, cy, cz, R, few) => {
+    const H = R * (0.42 + r() * 0.3), k = Math.max(5, Math.round(per * (few ? 0.6 : 1) * (0.45 + R / 650)));
     for (let j = 0; j < k; j++) {
-      const ox = (r() - 0.5) * 560, oz = (r() - 0.5) * 560, oy = r() * 140;
-      const s = 230 + r() * 300; rad = Math.max(rad, Math.hypot(ox, oz) + s * 0.35);
-      const shade = oy < 40 ? 2 : oy < 90 ? 1 : 0;
-      const sp = new THREE.Sprite(mats[ti * 3 + shade]); sp.position.set(cx + ox, cy + oy, cz + oz); sp.scale.set(s, s * 0.72, 1); sp.renderOrder = 1; scene.add(sp);
+      const a = r() * 6.283, d = Math.sqrt(r()), top = H * (1 - d * d * 0.85), y = j < k * 0.4 ? r() * 0.12 * H : r() * top; // a flat base of puffs, then a dome
+      puffs.push([cx + Math.cos(a) * d * R, cy + y, cz + Math.sin(a) * d * R, R * lerp(0.95, 0.6, d) * (0.65 + r() * 0.45), clamp(y / H, 0, 1), r(), Math.cos(a) * d, clamp(y / H, 0, 1) * 1.1 - 0.25, Math.sin(a) * d]);
     }
-    cloudCenters.push({ x: cx, y: cy + 70, z: cz, r: rad });
+    cloudCenters.push({ x: cx, y: cy + H * 0.35, z: cz, r: R * 0.95 });
+  };
+  const size = () => 190 + 520 * r() ** 2.2;
+  for (let i = 0; i < n; i++) {
+    const cx = (r() * 2 - 1) * 14000, cz = (r() * 2 - 1) * 14000, cy = CLOUD_BASE - 60 + r() * 260;
+    if (Math.hypot(cx - AF.x, cz - (AF.z + 600)) < 1200) continue;
+    const R = size(); heap(cx, cy, cz, R); if (R > 300 && r() < 0.6) { const a = r() * 6.283; heap(cx + Math.cos(a) * R * 1.1, cy, cz + Math.sin(a) * R * 1.1, R * 0.55); }
   }
   // and a thinner layer over the rest of the world
-  for (let i = 0; i < n * 0.6; i++) {
+  for (let i = 0; i < n * 0.7; i++) {
     const cx = (r() * 2 - 1) * (OUT - 2000), cz = (r() * 2 - 1) * (OUT - 2000);
     if (Math.abs(cx) < 14000 && Math.abs(cz) < 14000) continue;
-    if (r() < tDes(cz) * 0.85 || r() > 0.4 + tArc(cz) * 0.6) continue;
-    const cy = 1450 + r() * 900, k = 4 + (r() * 6 | 0), ti = r() * 3 | 0; let rad = 0;
-    for (let j = 0; j < k; j++) { const ox = (r() - 0.5) * 700, oz = (r() - 0.5) * 700, oy = r() * 160, s2 = 280 + r() * 360; rad = Math.max(rad, Math.hypot(ox, oz) + s2 * 0.35); const sp = new THREE.Sprite(mats[ti * 3 + (oy < 50 ? 2 : oy < 100 ? 1 : 0)]); sp.position.set(cx + ox, cy + oy, cz + oz); sp.scale.set(s2, s2 * 0.72, 1); sp.renderOrder = 1; scene.add(sp); }
-    cloudCenters.push({ x: cx, y: cy + 70, z: cz, r: rad });
+    if (r() < tDes(cz) * 0.85 || r() > 0.45 + tArc(cz) * 0.55) continue;
+    heap(cx, CLOUD_BASE + r() * 500, cz, size() * 1.25, true);
   }
+  // one instanced draw: ca = place and size, cb = height in the cloud, picture, tint, cn = which side of the heap it is on (longer toward the outside)
+  const N = puffs.length, ca = new THREE.InstancedBufferAttribute(new Float32Array(N * 4), 4).setUsage(THREE.DynamicDrawUsage), cb = new THREE.InstancedBufferAttribute(new Float32Array(N * 3), 3).setUsage(THREE.DynamicDrawUsage), cn = new THREE.InstancedBufferAttribute(new Float32Array(N * 3), 3).setUsage(THREE.DynamicDrawUsage);
+  const g = new THREE.InstancedBufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3)); g.setIndex([0, 1, 2, 0, 2, 3]); g.setAttribute('ca', ca); g.setAttribute('cb', cb); g.setAttribute('cn', cn); g.instanceCount = N;
+  const A = attribute('ca', 'vec4'), B = attribute('cb', 'vec3'), map = puffTexture();
+  // the quad faces the camera but stays upright, so clouds don't roll when you do
+  const toC = normalize(cameraPosition.sub(A.xyz)), right = normalize(cross(vec3(0, 1, 0.001), toC)), up = cross(toC, right);
+  const m = new THREE.NodeMaterial(); Object.assign(m, { transparent: true, depthWrite: false, fog: false, side: THREE.DoubleSide });
+  m.positionNode = A.xyz.add(right.mul(positionGeometry.x.mul(A.w))).add(up.mul(positionGeometry.y.mul(A.w).mul(0.8)));
+  const vA = vertexStage(A), vB = vertexStage(B), vR = vertexStage(right), vU = vertexStage(up), vC = vertexStage(toC), vN = vertexStage(attribute('cn', 'vec3'));
+  m.fragmentNode = withOutput(Fn(() => {
+    const flip = select(fract(vB.z.mul(7)).greaterThan(0.5), float(1), float(-1)), q = vec2(positionGeometry.x.mul(flip), positionGeometry.y).mul(0.5).add(0.5);
+    const t = texture(map, q.add(vec2(fract(floor(vB.y.add(0.5)).mul(0.5)).mul(2), floor(vB.y.add(0.5).mul(0.5)))).mul(0.5));
+    const toP = positionWorld.sub(cameraPosition), dist = length(toP);
+    const a = t.a.mul(smoothstep(40, 380, length(vA.xyz.sub(cameraPosition)).sub(vA.w.mul(0.15)))).toVar();
+    If(a.lessThan(0.01), () => { Discard(); });
+    const nx = t.r.mul(2).sub(1).mul(flip), ny = t.g.mul(2).sub(1), nz = max(nx.mul(nx).add(ny.mul(ny)).oneMinus(), 0.02).sqrt();
+    const n = normalize(vR.mul(nx).add(vU.mul(ny)).add(vC.mul(nz)).mul(0.42).add(vN.mul(0.95)));
+    const wrap = dot(n, skyU.uSun).mul(0.5).add(0.5);
+    const hgt = tslClamp(vB.x.add(positionGeometry.y.mul(0.28)), 0, 1); // how high in the heap this bit is
+    const lit = pow(wrap, 1.25).mul(hgt.mul(0.72).add(0.28)).mul(t.b.mul(0.3).add(0.75));
+    const col = mix(cloudU.uShade.mul(hgt.mul(0.45).add(0.8)), cloudU.uLit, tslClamp(lit.mul(1.25), 0, 1)).toVar();
+    const glow = pow(max(dot(vC.negate(), skyU.uSun), 0), 10); // thin edges light up when the sun is behind
+    col.addAssign(cloudU.uLit.mul(glow).mul(smoothstep(0.35, 1.1, length(vN))).mul(0.4));
+    const f = airFactor(toP).mul(0.92);
+    return vec4(mix(col, airColor(toP, f), f), a.mul(0.94));
+  })());
+  const mesh = new THREE.Mesh(g, m); mesh.frustumCulled = false; mesh.renderOrder = 1; scene.add(mesh);
+  CLOUDS = { puffs, ca, cb, cn, order: Uint16Array.from({ length: N }, (_, i) => i), d: new Float32Array(N), at: new V3(1e9, 0, 0) };
+  sortClouds(true);
+  // their shadows, seen from straight above
+  const S = 512, c = document.createElement('canvas'); c.width = c.height = S; const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, S, S);
+  for (const p of puffs) { const u = (p[0] / (OUT * 2) + 0.5) * S, v = (p[2] / (OUT * 2) + 0.5) * S, rad = Math.max(1.6, p[3] / (OUT * 2) * S * 1.05), gr = x.createRadialGradient(u, v, 0, u, v, rad); gr.addColorStop(0, 'rgba(255,255,255,0.34)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = gr; x.fillRect(u - rad, v - rad, rad * 2, rad * 2); }
+  SHADE.tex.image = { data: new Uint8Array(x.getImageData(0, 0, S, S).data.buffer), width: S, height: S }; SHADE.tex.needsUpdate = true;
+}
+// far puffs first, so the near ones draw over them; redone when the camera has moved a little
+function sortClouds(now) {
+  const C = CLOUDS, cp = camera.position; if (!C || (!now && C.at.distanceToSquared(cp) < 1600)) return;
+  C.at.copy(cp); const { puffs, d, order } = C;
+  for (let i = 0; i < puffs.length; i++) { const p = puffs[i], x = p[0] - cp.x, y = p[1] - cp.y, z = p[2] - cp.z; d[i] = x * x + y * y + z * z; }
+  order.sort((a, b) => d[b] - d[a]);
+  for (let i = 0; i < order.length; i++) { const p = puffs[order[i]], o = i * 4, e = i * 3; C.ca.array[o] = p[0]; C.ca.array[o + 1] = p[1]; C.ca.array[o + 2] = p[2]; C.ca.array[o + 3] = p[3]; C.cb.array[e] = p[4]; C.cb.array[e + 1] = Math.floor(p[5] * 3.999); C.cb.array[e + 2] = p[5]; C.cn.array[e] = p[6]; C.cn.array[e + 1] = p[7]; C.cn.array[e + 2] = p[8]; }
+  C.ca.needsUpdate = C.cb.needsUpdate = C.cn.needsUpdate = true;
 }
 
 // =====================================================================
@@ -1525,9 +1818,11 @@ function propDiscTexture(tip) {
   const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d');
   const col = new THREE.Color(tip), rgb = `${col.r * 255 | 0},${col.g * 255 | 0},${col.b * 255 | 0}`;
   const g = x.createRadialGradient(128, 128, 0, 128, 128, 128);
-  g.addColorStop(0, 'rgba(25,25,25,0)'); g.addColorStop(0.2, 'rgba(25,25,25,0.55)'); g.addColorStop(0.55, 'rgba(25,25,25,0.4)'); g.addColorStop(0.88, 'rgba(25,25,25,0.22)');
-  g.addColorStop(0.9, `rgba(${rgb},0.75)`); g.addColorStop(0.985, `rgba(${rgb},0.6)`); g.addColorStop(1, `rgba(${rgb},0)`);
+  g.addColorStop(0, 'rgba(25,25,25,0)'); g.addColorStop(0.2, 'rgba(25,25,25,0.4)'); g.addColorStop(0.55, 'rgba(25,25,25,0.24)'); g.addColorStop(0.88, 'rgba(25,25,25,0.12)');
+  g.addColorStop(0.9, `rgba(${rgb},0.13)`); g.addColorStop(0.985, `rgba(${rgb},0.08)`); g.addColorStop(1, `rgba(${rgb},0)`);
   x.fillStyle = g; x.fillRect(0, 0, 256, 256);
+  // where the blades smear: a few soft darker and lighter sectors
+  for (let i = 0; i < 6; i++) { const a = i / 6 * 6.283, k = x.createConicGradient(a, 128, 128); k.addColorStop(0, 'rgba(255,255,255,0)'); k.addColorStop(0.035, i % 2 ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.16)'); k.addColorStop(0.07, 'rgba(255,255,255,0)'); x.globalCompositeOperation = 'source-atop'; x.fillStyle = k; x.fillRect(0, 0, 256, 256); }
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 const MAT_CACHE = {};
@@ -1542,8 +1837,8 @@ function sharedMats(key, ace, boss) {
     dark: pbr({ color: 0x1d1f1d, roughness: 0.62, metalness: 0.25 }), metal: pbr({ color: 0x8a8d90, roughness: 0.32, metalness: 0.85 }),
     chrome: pbr({ color: 0xc9ccd0, roughness: 0.16, metalness: 1 }), tyre: pbr({ color: 0x161616, roughness: 0.9, metalness: 0 }),
     exhaust: pbr({ color: 0x3b2c24, roughness: 0.8, metalness: 0.5 }), frame: pbr({ color: 0x2a2d29, roughness: 0.55, metalness: 0.3 }),
-    glass: pbr({ color: 0xb4cde0, roughness: 0.03, metalness: 0.1, transparent: true, opacity: 0.26, envMapIntensity: 2.4, depthWrite: false }),
-    tip: pbr({ color: 0xd9a92a, roughness: 0.5 }), glassNoseCover: pbr({ color: 0xb4cde0, roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.38, envMapIntensity: 2.2, depthWrite: false }),
+    glass: glazing(pbr({ color: 0xb4cde0, roughness: 0.03, metalness: 0.1, transparent: true, opacity: 0.26, envMapIntensity: 2.4, depthWrite: false })),
+    tip: pbr({ color: 0xd9a92a, roughness: 0.5 }), glassNoseCover: glazing(pbr({ color: 0xb4cde0, roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.38, envMapIntensity: 2.2, depthWrite: false })),
     disc: new THREE.MeshBasicNodeMaterial({ map: propDiscTexture(0xd9a92a), transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide }),
     insignia: pbr({ map: insigniaTexture(lk.insignia), transparent: true, roughness: 0.62, metalness: 0.1, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }),
     band: pbr({ color: BS ? BS.trim : ace && lk.aceBand ? 0xb02a22 : (lk.bandCol ?? 0x777777), roughness: 0.5, metalness: 0.15 }), pilot: lam(0x5a4330), suit: lam(0x4a4a36), helmet: lam(0xd9dad2),
@@ -5598,7 +5893,7 @@ function fillSettings() {
   else $('btnEnd').textContent = 'End mission';
 }
 $('setControl').addEventListener('change', e => { settings.control = e.target.value; saveSettings(); applyControlMode(); updateHint(); });
-$('setQuality').addEventListener('change', e => { settings.quality = e.target.value; saveSettings(); const q = QUALITY[settings.quality]; renderer.setPixelRatio(Math.min(devicePixelRatio || 1, q.pr)); renderer.shadowMap.enabled = q.shadows; applyOutputStyle(settings.quality); scene.traverse(o => { if (o.material) o.material.needsUpdate = true; }); if (q.bloom) setupPost(); onResize(); $('qualityNote').hidden = false; });
+$('setQuality').addEventListener('change', e => { settings.quality = e.target.value; saveSettings(); const q = QUALITY[settings.quality]; PACE.k = 1; setSharpness(); renderer.shadowMap.enabled = q.shadows; applyOutputStyle(settings.quality); scene.traverse(o => { if (o.material) o.material.needsUpdate = true; }); if (q.bloom) setupPost(); onResize(); $('qualityNote').hidden = false; });
 $('setVolume').addEventListener('input', e => { settings.volume = +e.target.value; saveSettings(); Sfx.vol(settings.volume); });
 $('setInvert').addEventListener('change', e => { settings.invert = e.target.checked; saveSettings(); });
 $('setKill').addEventListener('change', e => { settings.killcam = e.target.checked; saveSettings(); });
@@ -5754,12 +6049,12 @@ function updateHint() {
 //  brighter and searchlights sweep the sky round the targets.
 // =====================================================================
 const TOD_PRESETS = {
-  day: { name: 'Day', sun: [-0.45, 0.7, 0.55], zen: '#3d6aa3', mid: '#93b4d6', hor: '#c3d3df', sea: '#7a92a3', sunCol: [1, 0.95, 0.85], halo: 1, cirrus: [1, 0.98, 0.95], stars: 0,
-    light: [0xfff0d8, 2.9], hemi: [0xd6e4f5, 0x5d5c42, 1.35], water: 1, glint: [1, 0.93, 0.82], cloud: [1, 1, 1], smoke: 1, env: 0x51603c, tracer: 1, tracerFog: 1, lights: false },
-  sunset: { name: 'Sunset', sun: [0.86, 0.1, 0.5], zen: '#2c3d6e', mid: '#9a7a86', hor: '#f0a466', sea: '#6c5a5c', sunCol: [1, 0.62, 0.32], halo: 2.6, cirrus: [1, 0.66, 0.5], stars: 0,
-    light: [0xffa860, 2.3], hemi: [0xc8a0a0, 0x45362c, 0.95], water: 0.5, glint: [1, 0.6, 0.3], cloud: [1, 0.78, 0.66], smoke: 0.75, env: 0x4a3d30, tracer: 1.25, tracerFog: 0.8, lights: true },
-  night: { name: 'Night', sun: [-0.35, 0.55, -0.6], zen: '#03060f', mid: '#08101f', hor: '#141e33', sea: '#0a1220', sunCol: [0.75, 0.8, 0.9], halo: 0.12, cirrus: [0.035, 0.04, 0.055], stars: 1,
-    light: [0x9fb4ff, 0.5], hemi: [0x34446a, 0x0c0f14, 0.4], water: 0.05, glint: [0.6, 0.66, 0.8], cloud: [0.05, 0.055, 0.075], smoke: 0.12, env: 0x0d1210, tracer: 1.7, tracerFog: 0.45, lights: true },
+  day: { name: 'Day', sun: [-0.45, 0.7, 0.55], zen: '#3d6aa3', mid: '#93b4d6', hor: '#c3d3df', sea: '#7a92a3', sunCol: [1, 0.95, 0.85], halo: 1, cirrus: [1, 0.98, 0.95], stars: 0, blue: '#8fb0d0', warm: [1, 0.93, 0.82], warmK: 0.3, cshade: 0.5, decal: 0.5,
+    light: [0xfff0d8, 2.9], hemi: [0xd6e4f5, 0x5d5c42, 1.35], water: 1, glint: [1, 0.93, 0.82], cloud: [1.75, 1.68, 1.58], cloudLow: [0.4, 0.47, 0.58], smoke: 1, env: 0x51603c, tracer: 1, tracerFog: 1, lights: false },
+  sunset: { name: 'Sunset', sun: [0.86, 0.1, 0.5], zen: '#2c3d6e', mid: '#9a7a86', hor: '#f0a466', sea: '#6c5a5c', sunCol: [1, 0.62, 0.32], halo: 2.6, cirrus: [1, 0.66, 0.5], stars: 0, blue: '#a8848c', warm: [1.5, 0.72, 0.34], warmK: 0.8, cshade: 0.3, decal: 0.42,
+    light: [0xffa860, 2.3], hemi: [0xc8a0a0, 0x45362c, 0.95], water: 0.5, glint: [1, 0.6, 0.3], cloud: [2.1, 1.0, 0.5], cloudLow: [0.3, 0.22, 0.3], smoke: 0.75, env: 0x4a3d30, tracer: 1.25, tracerFog: 0.8, lights: true },
+  night: { name: 'Night', sun: [-0.35, 0.55, -0.6], zen: '#03060f', mid: '#08101f', hor: '#141e33', sea: '#0a1220', sunCol: [0.75, 0.8, 0.9], halo: 0.12, cirrus: [0.035, 0.04, 0.055], stars: 1, blue: '#101a2c', warm: [0.1, 0.12, 0.17], warmK: 0.3, cshade: 0.35, decal: 0.4,
+    light: [0xa9bcf5, 1.15], hemi: [0x44587f, 0x10141a, 0.8], water: 0.1, glint: [0.6, 0.66, 0.8], cloud: [0.085, 0.1, 0.14], cloudLow: [0.012, 0.015, 0.026], smoke: 0.12, env: 0x0d1210, tracer: 1.7, tracerFog: 0.45, lights: true },
 };
 const TOD = { key: 'day', tracer: 1, tracerFog: 1, night: false };
 let lightsFX = null;
@@ -5771,10 +6066,11 @@ function applyTimeOfDay(key) {
   skyU.uZen.value.set(P.zen); skyU.uMid.value.set(P.mid); skyU.uHor.value.set(P.hor); skyU.uSea.value.set(P.sea); waterU.uSea.value.set(P.sea);
   skyU.uSunCol.value.setRGB(...P.sunCol); skyU.uHalo.value = P.halo; skyU.uCirrus.value.setRGB(...P.cirrus); skyU.uStars.value = P.stars;
   // the fog fades into the horizon haze
-  SCENE_FOG.color.set(P.hor); fogU.uFogColor.value.copy(SCENE_FOG.color); FOG_SRGB.value.copy(SCENE_FOG.color).convertLinearToSRGB();
+  SCENE_FOG.color.set(P.hor); fogU.uFogColor.value.copy(SCENE_FOG.color);
+  fogU.uFogBlue.value.set(P.blue); fogU.uFogWarm.value.setRGB(...P.warm); fogU.uFogWarmK.value = P.warmK; SHADE.uCloud.value = P.cshade; SHADE.uDecal.value = P.decal; uNight.value = P.lights ? (key === 'night' ? 1 : 0.7) : 0;
   sun.color.set(P.light[0]); sun.intensity = P.light[1]; hemi.color.set(P.hemi[0]); hemi.groundColor.set(P.hemi[1]); hemi.intensity = P.hemi[2];
   waterU.uLight.value = P.water; waterU.uGlint.value.setRGB(...P.glint); SMOKE_LIGHT.value = P.smoke;
-  for (const m of CLOUD_MATS) m.color.copy(m.userData.base).multiply(_tc.setRGB(...P.cloud));
+  cloudU.uLit.value.setRGB(...P.cloud); cloudU.uShade.value.setRGB(...P.cloudLow);
   buildEnv(P.env); // the aircraft reflect this sky
   // lit windows, runway edge lights and the lighthouse
   if (P.lights && !lightsFX) {
@@ -5787,7 +6083,6 @@ function applyTimeOfDay(key) {
   }
   if (lightsFX) lightsFX.points.visible = P.lights;
 }
-const _tc = new THREE.Color();
 // searchlights: beams that sweep the sky round a target at night and lock on to whoever they catch
 let BEAM_MAT = null;
 function beamMat() {
@@ -5857,6 +6152,46 @@ function missionLights(kind) {
   else if (kind === 'naval' && GW.ship) { GW.lights = GW.lights || []; for (const [x, z] of [[-5, -8], [5, 20]]) GW.lights.push(makeSearchlight(x, z, 27, GW.ship.g, kind)); }
 }
 function clearSearchlights(kind) { GW.lights = (GW.lights || []).filter(s => { if (kind && s.kind !== kind) return true; (s.parent || scene).remove(s.g); return false; }); if (!GW.lights.length) GW.lit = false; }
+// =====================================================================
+//  The aircraft's shadow on the ground. The shadow map (High) only reaches 70 m round your own aircraft, so everyone else's, and
+//  yours on a phone, is a dark outline thrown along the sun's rays: it slides under you, tilts with the hill and sharpens as you come down.
+// =====================================================================
+const PLANE_SHADOWS = [];
+function shadowOutline(key) {
+  const s = SPECS[key], c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d'); x.filter = 'blur(2px)'; x.fillStyle = '#fff';
+  const poly = (...p) => { x.beginPath(); for (let i = 0; i < p.length; i += 2) x.lineTo(p[i], p[i + 1]); x.fill(); }, k = s.R / s.span * 128;
+  x.beginPath(); x.ellipse(64, 64, Math.max(4, k), 60, 0, 0, 6.283); x.fill();
+  if (s.jet && s.look.jet !== 'striker') { poly(64, 42, 122, 90, 122, 98, 64, 96); poly(6, 90, 64, 42, 64, 96, 6, 98); poly(64, 98, 90, 118, 90, 123, 38, 123, 38, 118); }
+  else { poly(64, 38, 122, 50, 122, 57, 64, 68); poly(64, 38, 6, 50, 6, 57, 64, 68); poly(64, 106, 88, 112, 88, 118, 40, 118, 40, 112); if (s.look.engines) for (const e of [44, 84]) { x.beginPath(); x.ellipse(e, 46, 4, 15, 0, 0, 6.283); x.fill(); } }
+  return new THREE.CanvasTexture(c);
+}
+const OUTLINES = {}, _sn = new V3(), _sx = new V3(), _sz = new V3(), _sq = new V3();
+function updatePlaneShadows() {
+  const all = renderer.shadowMap.enabled; let n = 0;
+  if (SUN.y > 0.08) for (const p of G.planes) {
+    if (p.gone || n >= 12 || p.pos.distanceToSquared(camera.position) > 9e6 || (all && G.player && p.pos.distanceToSquared(G.player.pos) < 4500)) continue;
+    let t = 0; for (let i = 0; i < 5; i++) { _sq.copy(p.pos).addScaledVector(SUN, -t); t = Math.max(0, (p.pos.y - Math.max(groundH(_sq.x, _sq.z), waterLevelAt(_sq.x, _sq.z))) / SUN.y); }
+    _sq.copy(p.pos).addScaledVector(SUN, -t); if (t > 1400) continue;
+    const g = groundH(_sq.x, _sq.z), wet = g < waterLevelAt(_sq.x, _sq.z), [gx, gz] = wet ? [0, 0] : slopeAt(_sq.x, _sq.z, 4); _sn.set(-gx, 1, -gz).normalize();
+    let S = PLANE_SHADOWS[n]; if (!S) { const m = new THREE.MeshBasicNodeMaterial({ color: 0x04060a, transparent: true, depthWrite: false, fog: false, polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -10, side: THREE.DoubleSide }); S = new THREE.Mesh(new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2), m); S.matrixAutoUpdate = false; S.frustumCulled = false; S.renderOrder = -1; S.userData.k = ''; scene.add(S); PLANE_SHADOWS.push(S); }
+    if (S.userData.k !== p.key) { S.userData.k = p.key; const had = !!S.material.alphaMap; S.material.alphaMap = OUTLINES[p.key] || (OUTLINES[p.key] = shadowOutline(p.key)); if (!had) S.material.needsUpdate = true; }
+    // lay the wings and the fuselage onto the slope along the sun's rays
+    const sn = Math.max(0.12, SUN.dot(_sn)), lay = (v, k) => v.addScaledVector(SUN, -v.dot(_sn) / sn).multiplyScalar(k);
+    lay(_sx.copy(p.right), p.spec.span / 2); lay(_sz.copy(p.fwd).negate(), p.spec.length / 2);
+    S.matrix.makeBasis(_sx, _sn, _sz).setPosition(_sq.x, Math.max(_sq.y, 0) + 0.3, _sq.z); S.matrixWorldNeedsUpdate = true;
+    S.material.opacity = SHADE.uDecal.value * (wet ? 0.55 : 1.25) * (1 - smooth(150, 1400, t) * 0.92); S.visible = true; n++;
+  }
+  for (; n < PLANE_SHADOWS.length; n++) PLANE_SHADOWS[n].visible = false;
+}
+// If the game can't keep up, draw it a little less sharply: better soft than jerky.
+const PACE = { avg: 1 / 60, slow: 0, k: 1 };
+function keepPace(rdt) {
+  if (document.hidden || G.time < 5) return; // the first seconds are bumpy while the graphics warm up
+  PACE.avg += (Math.min(rdt, 0.15) - PACE.avg) * 0.05; // one hitch hardly moves the average
+  PACE.slow = PACE.avg > 1 / 36 ? PACE.slow + rdt : 0;
+  if (PACE.slow > 2.5 && PACE.k > 0.56) { PACE.k *= 0.84; PACE.slow = 0; PACE.avg = 1 / 60; setSharpness(); onResize(); }
+}
+function setSharpness() { renderer.setPixelRatio(Math.max(0.6, Math.min(devicePixelRatio || 1, QUALITY[settings.quality].pr) * PACE.k)); }
 // =====================================================================
 //  Main loop
 // =====================================================================
@@ -5928,7 +6263,7 @@ function frame(now) {
     smokeFX.update(dt); fireFX.update(dt); updateBlastFX(dt);
     for (const p of G.planes) if (!p.gone) p.visuals(dt);
     updateCamera(dt, rdt);
-    updateFov(rdt);
+    updateFov(rdt); if (G.state === 'play') keepPace(rdt);
     if (isTouch && !G.portraitDismissed) $('portrait').hidden = innerHeight <= innerWidth;
   } else {
     if (NET.on && G.state === 'menu') { for (const p of G.planes) if (p.remote && !p.gone) { remoteStep(p, rdt); p.visuals(rdt); } netTick(0); }
@@ -5939,7 +6274,7 @@ function frame(now) {
   if (G.state === 'paused' || G.state === 'play') $('portrait').hidden = $('portrait').hidden || G.state !== 'play';
   flash.intensity = Math.max(0, flash.intensity - rdt * 14); muzzleLight.intensity = Math.max(0, muzzleLight.intensity - rdt * 45);
   waterU.uTime.value = skyU.uTime.value = now / 1000;
-  sky.position.copy(camera.position);
+  sky.position.copy(camera.position); updateTrees(); sortClouds(); updatePlaneShadows();
   const fp = G.player && G.state !== 'menu' ? G.player.pos : camera.position;
   sun.position.copy(fp).addScaledVector(SUN, 600); sun.target.position.copy(fp);
   if (tracerMesh) updateTracers();
@@ -5950,7 +6285,7 @@ function frame(now) {
 
 // Bloom on the high setting: the sun, tracers, fires and explosions glow. Loaded on demand.
 // A RenderPipeline: the scene pass (half float, 4x MSAA) plus bloom, then the pipeline's output transform applies
-// ACES and sRGB. It follows the renderer's size and pixel ratio by itself.
+// AgX and sRGB. It follows the renderer's size and pixel ratio by itself.
 let renderPipeline = null;
 async function setupPost() {
   if (!QUALITY[settings.quality].bloom || renderPipeline) return;
@@ -5961,7 +6296,8 @@ async function setupPost() {
     // Since r181/r182 bloom grows linearly with strength (it used to grow with strength squared),
     // so 0.32 * 0.32 keeps the glow we tuned with 0.32 on the old three.js. BloomNode is the same
     // algorithm as the old UnrealBloomPass (half-resolution, 5 mips), so the numbers carry over.
-    const p = new THREE.RenderPipeline(renderer, color.add(bloom(color, 0.1024, 0.45, 1.05)));
+    const p = new THREE.RenderPipeline(renderer, develop(color.add(bloom(color, 0.09, 0.5, 1.6))));
+    p.outputColorTransform = false; // develop() has done it
     renderPipeline = p;
   } catch (e) { console.warn('post-processing unavailable', e); renderPipeline = null; }
 }
@@ -5978,12 +6314,12 @@ function updateFov(rdt) {
 
 // QA hook: run the simulation headless, e.g. window.__sim(60)
 window.__sim = (seconds, dt = 1 / 60) => { const n = Math.round(seconds / dt); for (let i = 0; i < n && G.state === 'play'; i++) { simulate(dt); smokeFX.update(dt); fireFX.update(dt); } const p = G.player; return p && { state: G.state, phase: G.mission && G.mission.phase, wave: G.mission && G.mission.wave, alive: p.alive, onGround: p.onGround, alt: +p.pos.y.toFixed(1), speedKmh: +(p.V * 3.6).toFixed(0), gear: p.gear, kills: G.stats.kills, shots: G.stats.shots, hits: G.stats.hits, enemies: enemies().length, fuel: +p.fuel.toFixed(0), time: +G.time.toFixed(1) }; };
-window.__game = { get post() { return !!renderPipeline; }, get fx() { return { smokeFX, fireFX }; }, camera, B, world: { coastX, groundH, TOWN, AF }, set hud(v) { hud.hidden = !v; },
+window.__game = { info: () => ({ calls: renderer.info.render.drawCalls, tris: renderer.info.render.triangles, webgpu: !!renderer.backend.isWebGPUBackend, sharpness: +renderer.getPixelRatio().toFixed(2) }), get post() { return !!renderPipeline; }, get fx() { return { smokeFX, fireFX }; }, camera, B, world: { coastX, groundH, TOWN, AF }, set hud(v) { hud.hidden = !v; },
   // resolves with a PNG of the next frame (rendered inside the renderer's loop, so the bloom pipeline's scene pass is fresh)
   renderNow(dt = 0) {
     return new Promise(resolve => renderer.setAnimationLoop(() => {
       renderer.setAnimationLoop(frame);
-      smokeFX.update(dt); fireFX.update(dt); updateBlastFX(dt); for (const p of G.planes) if (!p.gone) p.visuals(0); sky.position.copy(camera.position); updateTracers();
+      smokeFX.update(dt); fireFX.update(dt); updateBlastFX(dt); for (const p of G.planes) if (!p.gone) p.visuals(0); sky.position.copy(camera.position); updateTrees(true); sortClouds(true); updatePlaneShadows(); updateTracers();
       if (renderPipeline && QUALITY[settings.quality].bloom) renderPipeline.render(); else renderer.render(scene, camera);
       resolve(canvas.toDataURL('image/png'));
     }));

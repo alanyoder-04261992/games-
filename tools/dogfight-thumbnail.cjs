@@ -13,7 +13,7 @@ const out = process.argv[2], cfg = JSON.parse(process.argv[3] || '{}');
   await pg.goto('http://localhost:8080/games/dogfight/play.html');
   await pg.waitForFunction(() => window.__game && window.__game.G.state === 'menu', null, { timeout: 180000 });
   await pg.waitForFunction(() => window.__game.post, null, { timeout: 60000 }).catch(() => console.log('no bloom'));
-  await pg.click('#btnQuick');
+  await pg.evaluate(() => { window.__freeze = true; document.getElementById('btnQuick').click(); }); // not pg.click: it waits for smooth frames, which a software renderer can't give
   await pg.evaluate((cfg) => {
     const g = window.__game, { G, camera, B, world } = g, { smokeFX, fireFX } = g.fx;
     g.hud = false; document.getElementById('touch').hidden = true; document.getElementById('portrait').hidden = true;
