@@ -7,14 +7,15 @@ import { ROOK_TILE as TILE } from './tile.js';
 
 export default {
   id: 'rook',
-  version: '2.10', // shown on the home tile; bump it whenever you improve the game (2.10: lay down shows every card at once)
+  version: '2.11', // shown on the home tile; bump it whenever you improve the game (2.11: a better-looking table)
   // shown once per device, the first time Rook opens after this update (core/app.js showNews)
   news: {
-    id: '2.10',
+    id: '2.11',
     title: 'New in Rook',
     items: [
-      'Lay down shows every card at once: when the rest of the tricks are sure to be yours, tap “Lay down — the rest are mine” and everyone’s remaining cards appear together, then the score. Turn the button on or off in Settings.',
-      'Master computer players: a level above Expert. The host picks it in Settings → Computer players.',
+      'A better-looking table: deep green cloth with a gold medallion, a walnut rail with brass trim, and warmer lamp light. The cards are the same ones you know.',
+      'Your hand is brighter, and yellow cards are easier to read on the table.',
+      'The card winning the trick has a cleaner gold glow, and the bid, trump and dealer coins have brass rims.',
     ],
   },
   sameDevice: 'private', // pass and play: several people on one device (hands are hidden: a cover screen between people)
