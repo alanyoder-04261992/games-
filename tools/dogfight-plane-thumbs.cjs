@@ -17,7 +17,7 @@ const only = process.argv.slice(2);
   await pg.addInitScript(() => localStorage.setItem('dogfight.settings', JSON.stringify({ quality: 'high', control: 'stick-assist', phone: 'off' })));
   await pg.goto('http://localhost:8080/games/dogfight/play.html');
   await pg.waitForFunction(() => window.__game && window.__game.G.state === 'menu', null, { timeout: 240000 });
-  await pg.click('#btnQuick'); await pg.waitForTimeout(300);
+  await pg.evaluate(() => { window.__freeze = true; document.getElementById('btnQuick').click(); }); // not pg.click: it waits for smooth frames, which a software renderer can't give
   const keys = only.length ? only : await pg.evaluate(() => Object.keys(window.__game.SPECS));
   for (const k of keys) {
     await pg.evaluate((k) => {

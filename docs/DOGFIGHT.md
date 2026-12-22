@@ -37,7 +37,10 @@ Rendering uses AgX tone mapping with a gentle contrast curve (`develop`). High d
 - **Smoke and fire** are textured billows, each turned its own way, with smoke lit from the sun's side.
 - **Town.** Walls have rows of windows, some lit after dark, and roofs have tiles.
 
-The aircraft have metallic and glossy materials that reflect a blurred copy of the sky, and their paint is weathered with panel lines, rivets and chipped seams. Contrails form above 2,700 m, muzzle flashes light the wings, and the field of view widens with speed.
+- **Aircraft.** Fuselages are lofted skins with wing-root fillets, and canopies are bent to fit them (`fuselageShape`, `canopyShape`). `planeMaterial` paints them: a `wear` attribute per vertex says where paint is rubbed to metal, sooty (exhausts, guns) or oily, and the camouflage's alpha channel holds the grime. Its per-aircraft `hurt` uniform adds the scorching and folds a torn wing tip away, so all aircraft of a type still share geometry and materials. Bullet holes are up to 28 small patches per wing and per body in one mesh each (`scar`). While the menu is open the other aircraft of your era are built one at a time, so none has to be made mid-fight.
+- **Cockpit.** `buildCockpit` makes it for your own aircraft only, at half scale with a high-precision transform (`steady`) so it doesn't shake far from the origin. `drawGauges` redraws the instruments about 12 times a second. New aircraft need an `eye` point that keeps the fuselage below the panel.
+
+The aircraft reflect a blurred copy of the sky. Contrails form above 2,700 m, muzzle flashes light the wings, and the field of view widens with speed.
 
 The **High** setting adds bloom, 4× multisampling, the shadow map, finer terrain and textures, and more trees and cloud puffs. Phones default to Medium.
 
@@ -180,7 +183,8 @@ A co-op round starts in **free play**: no raiders. The menu shows a *Free play* 
   - The jets have afterburners (hold boost at full throttle; it burns fuel three times as fast instead of running out), fly-by-wire that pulls to 9 g and no further, a transonic drag rise that holds them to about 740 mph, tricycle gear, and two more missiles and four more flares than the 1940s fighters.
   - Raiders fly the other side's aircraft of your era: pick a 1940s fighter and you meet 1940s fighters, pick a jet and you meet jets.
   - The picker shows each aircraft with a small picture rendered from the game (`node tools/dogfight-plane-thumbs.cjs` remakes `public/games/dogfight/planes/*.jpg` after a model changes; it needs `npm start` running and Playwright), its top speed, guns and missiles, and two fun facts.
-  - Every aircraft has moving ailerons (flaperons on the jets), elevators (all-moving tailplanes on the jets) and rudders, retracting gear, a canopy with a pilot inside, and a cockpit view with working gauges. The propellers blur to a disc at speed; the jets' nozzles glow with the throttle and show an afterburner plume.
+  - Every aircraft has moving ailerons (flaperons on the jets), elevators (all-moving tailplanes on the jets) and rudders, landing flaps, retracting gear with wheel bays, a canopy with a pilot who looks around, and a modelled cockpit with working instruments. The propellers blur to a disc at speed; the jets' nozzles glow with the throttle and show an afterburner plume.
+- **Visible damage.** Bullet holes where rounds hit, scorching that follows each part's damage, a wing tip torn off past 60 % wing damage, and cracked cockpit glass. Rearming clears it (`mend`). Planes flown on other devices show the hits this device sees.
 - **Guns.** Rounds are ballistic, with muzzle velocity and gravity drop. Wing guns converge at 300 m. Every second or third round is a tracer.
 - **Damage model.** Each part has its own hit points: engine, fuel tank, left wing, right wing, tail, pilot and fuselage.
   - An engine hit loses power, then smokes, and can catch fire or seize.
