@@ -1,124 +1,28 @@
-// Broadside 3D sea (three.js r187). Everything is modelled in code: a deep-blue reflective ocean
-// with sunlit swell under a physically based sky with drifting clouds, two charts painted on the
-// water with glowing frames and lit buoys, warships in haze-grey plating with portholes, hull
-// numbers, guard rails, lifeboats, turning radars, and the fleet's colour on hull stripes, funnel
-// bands and turret roofs; shells that arc in, water columns on a miss, explosions with soft
-// shockwaves, debris, scorch marks, fire and smoke on a hit, ships that roll over and sink and
-// leave an oil slick, a lighthouse and gulls. Bloom makes fire and lights glow. The enemy grid sits
-// to the north, your own fleet to the south. "Low" quality drops reflections and bloom.
+// Broadside 3D sea (three.js r187). Everything is modelled in code: a wind-blown ocean (sea.js)
+// under a physically based sky with drifting clouds, two charts marked out on the water with float
+// lines and buoys, a fleet of warships (ships.js), shells that arc in, plumes of white water on a
+// miss, fireballs that boil into black smoke on a hit, scorched decks, ships that heel over and
+// settle in an oil slick, weathered islands with surf, a lighthouse and gulls. Bloom makes
+// fire and lights glow. The enemy grid sits to the north, your own fleet to the south. "Low"
+// quality drops reflections and bloom.
 // Renders with WebGPURenderer, which falls back to WebGL 2 by itself where WebGPU is missing.
 import * as THREE from '../../vendor/three/three.webgpu.min.js';
-import { pass, context, renderOutput, rangeFogFactor, vec4, uniform, vec2, vec3, float, positionWorld, cameraPosition, normalize, reflect, max, dot, pow, length, mix, smoothstep, reflector } from '../../vendor/three/three.tsl.min.js';
-import { RoundedBoxGeometry } from '../../vendor/three/addons/geometries/RoundedBoxGeometry.js';
-import { WaterMesh } from '../../vendor/three/addons/objects/WaterMesh.js';
+import { pass, context, renderOutput, rangeFogFactor, vec2, vec3, vec4, uniform, uv, texture, time, mix, smoothstep } from '../../vendor/three/three.tsl.min.js';
+import { mergeGeometries } from '../../vendor/three/addons/utils/BufferGeometryUtils.js';
 import { SkyMesh } from '../../vendor/three/addons/objects/SkyMesh.js';
 import { bloom } from '../../vendor/three/addons/tsl/display/BloomNode.js';
 import { SHIPS, shipCells, COLS } from './engine.js';
+import { std, seeded, valueNoise, fbm, canvasTexture, pixelTexture, share, disposeTree, lerp, smooth, clamp01 } from './kit.js';
+import { Sea, waveTexture, foamLace } from './sea.js';
+import { buildShip, MAT } from './ships.js';
 
 export const FLEET_COLORS = ['#2f6fd6', '#c8372d'];
 const OVERLAY = 1; // render layer the water's reflection camera doesn't see
-
-// The reflective sea. WaterMesh's own uniforms (normals, sun, colour, distortion) with a shader
-// that keeps three things the old Water had: its own wave clock (so the swell can run slower than
-// real time), the flatter wave normals (vec3(1.5, 1, 1.5)), and a mirror camera that sees only
-// layer 0, so grid lines and labels aren't reflected.
-class Sea extends WaterMesh {
-  constructor(geometry, options, camera) {
-    super(geometry, options);
-    this.time = uniform(0);
-    this.shallowColor = uniform(new THREE.Color(options.shallowColor ?? 0x1f8aa6));
-    const t = this.time;
-    const uv = positionWorld.xz.mul(this.size);
-    const n = this.waterNormals.sample(uv.div(103).add(vec2(t.div(17), t.div(29))))
-      .add(this.waterNormals.sample(uv.div(107).sub(vec2(t.div(-19), t.div(31)))))
-      .add(this.waterNormals.sample(uv.div(vec2(8907, 9803)).add(vec2(t.div(101), t.div(97)))))
-      .add(this.waterNormals.sample(uv.div(vec2(1091, 1027)).sub(vec2(t.div(109), t.div(-113)))))
-      .mul(0.5)
-      .sub(1);
-    const surfaceNormal = normalize(n.xzy.mul(vec3(1.5, 1, 1.5)));
-    const worldToEye = cameraPosition.sub(positionWorld);
-    const eyeDirection = normalize(worldToEye);
-    const sunReflect = normalize(reflect(this.sunDirection.negate(), surfaceNormal));
-    const specularLight = pow(max(0, dot(eyeDirection, sunReflect)), 100).mul(this.sunColor).mul(2);
-    const diffuseLight = max(dot(this.sunDirection, surfaceNormal), 0).mul(this.sunColor).mul(0.5);
-    const distortion = surfaceNormal.xz.mul(float(0.001).add(float(1).div(length(worldToEye)))).mul(this.distortionScale);
-    const mirror = reflector({ resolutionScale: this.resolutionScale });
-    mirror.uvNode = mirror.uvNode.add(distortion);
-    mirror.reflector.getVirtualCamera(camera).layers.set(0);
-    this.add(mirror.target);
-    this.mirror = mirror;
-    const theta = max(dot(eyeDirection, surfaceNormal), 0);
-    const reflectance = pow(float(1).sub(theta), 5).mul(0.95).add(0.05);
-    // the body of the water: deep blue in the troughs, a lighter sunlit teal on the faces of the
-    // swell that turn toward the sun, and a whisper of foam on the steepest crests
-    const lit = max(dot(this.sunDirection, surfaceNormal), 0);
-    const body = mix(this.waterColor, this.shallowColor, smoothstep(0.45, 0.95, lit).mul(0.85))
-      .add(this.sunColor.mul(diffuseLight).mul(0.05));
-    const crest = float(1).sub(smoothstep(0.72, 0.86, surfaceNormal.y)).mul(0.22);
-    const water = mix(body, vec3(0.85, 0.92, 0.95), crest);
-    this.material.colorNode = mix(water, mirror.rgb.add(specularLight), reflectance);
-    this.material.transparent = false; // opaque like the old Water, so tinted patches and foam draw over it
-  }
-  dispose() {
-    this.mirror.dispose();
-    this.material.dispose();
-    this.geometry.dispose();
-  }
-}
 
 const ease = {
   out: (t) => 1 - (1 - t) ** 3,
   inOut: (t) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2),
 };
-const std = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.15, ...extra });
-
-function seeded(seed) {
-  let a = seed >>> 0 || 1;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-function canvasTexture(w, h, draw, { srgb = true, repeat = false } = {}) {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  draw(c.getContext('2d'), w, h);
-  const t = new THREE.CanvasTexture(c);
-  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-  if (repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.anisotropy = 8;
-  return t;
-}
-function waterNormals() {
-  const S = 256;
-  const r = seeded(21);
-  const waves = Array.from({ length: 16 }, () => ({ fx: Math.floor(r() * 9) - 4 || 1, fy: Math.floor(r() * 9) - 4 || 2, ph: r() * 6.28, a: 0.4 + r() }));
-  const n = (x, y) => waves.reduce((v, k) => v + k.a * Math.sin(((k.fx * x) / S + (k.fy * y) / S) * 6.283 + k.ph), 0);
-  return canvasTexture(
-    S,
-    S,
-    (g) => {
-      const img = g.createImageData(S, S);
-      for (let y = 0; y < S; y++)
-        for (let x = 0; x < S; x++) {
-          const dx = n(x + 1, y) - n(x - 1, y);
-          const dy = n(x, y + 1) - n(x, y - 1);
-          const len = Math.hypot(dx, dy, 2.2);
-          const i = (y * S + x) * 4;
-          img.data[i] = ((-dx / len) * 0.5 + 0.5) * 255;
-          img.data[i + 1] = ((-dy / len) * 0.5 + 0.5) * 255;
-          img.data[i + 2] = ((2.2 / len) * 0.5 + 0.5) * 255;
-          img.data[i + 3] = 255;
-        }
-      g.putImageData(img, 0, 0);
-    },
-    { srgb: false, repeat: true },
-  );
-}
 const glowTexture = (inner, outer) =>
   canvasTexture(128, 128, (g, w) => {
     const gr = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2);
@@ -128,18 +32,63 @@ const glowTexture = (inner, outer) =>
     g.fillStyle = gr;
     g.fillRect(0, 0, w, w);
   });
-const puffTexture = () =>
-  canvasTexture(128, 128, (g, w) => {
-    const r = seeded(9);
-    for (let k = 0; k < 9; k++) {
-      const x = w / 2 + (r() - 0.5) * 40, y = w / 2 + (r() - 0.5) * 40, rad = 22 + r() * 22;
-      const gr = g.createRadialGradient(x, y, 0, x, y, rad);
-      gr.addColorStop(0, 'rgba(255,255,255,0.55)');
-      gr.addColorStop(1, 'rgba(255,255,255,0)');
-      g.fillStyle = gr;
-      g.fillRect(0, 0, w, w);
-    }
+// A billow of smoke or steam: ragged edges, lit from the upper left like everything else.
+const puffTexture = (seed) => {
+  const noise = valueNoise(seed, 32);
+  const body = (u, v) => {
+    const d = Math.hypot(u - 0.5, v - 0.5) * 2;
+    return smooth(1, 0.15, d + (fbm(noise, u * 5, v * 5, 4) - 0.5) * 1.1);
+  };
+  return pixelTexture(128, 128, (u, v) => {
+    const a = body(u, v);
+    const light = clamp01(0.66 + (a - body(u - 0.07, v - 0.09)) * 0.9 + (0.5 - v) * 0.35);
+    return [light, light, light, a * clamp01((1 - Math.hypot(u - 0.5, v - 0.5) * 2) * 4) * 0.92];
   });
+};
+// A tongue of flame: broad and solid at the foot, torn and pointed at the top.
+const flameTexture = (seed) => {
+  const noise = valueNoise(seed, 32);
+  return pixelTexture(96, 128, (u, v) => {
+    const up = 1 - v;
+    const sway = (noise(up * 4, 2.5) - 0.5) * 0.3 * up;
+    const wide = 0.4 * (1 - up) ** 0.6 * smooth(-0.05, 0.22, up) + 0.02;
+    const d = Math.abs(u - 0.5 - sway) / wide + (fbm(noise, u * 7, v * 5, 3) - 0.5) * (0.6 + up);
+    const a = smooth(1, 0.25, d) * smooth(0, 0.1, up) * smooth(1, 0.85, up);
+    return [1, 0.72 + 0.28 * a, 0.5 + 0.5 * a * a, a];
+  });
+};
+// Flung water: a loose cloud of droplets.
+const sprayTexture = () => {
+  const noise = valueNoise(51, 64), fine = valueNoise(52, 64);
+  return pixelTexture(128, 128, (u, v) => {
+    const d = Math.hypot(u - 0.5, v - 0.5) * 2;
+    const drops = smooth(0.56, 0.8, noise(u * 30, v * 30)) * 0.5 + smooth(0.62, 0.85, fine(u * 63, v * 63)) * 0.6;
+    return [0.93, 0.97, 1, clamp01(drops * 0.7 + smooth(0.9, 0, d) * 0.4) * smooth(1, 0.1, d + (noise(u * 6, v * 6) - 0.5) * 0.7)];
+  });
+};
+// A column of white water: streaks that fray toward the top.
+const plumeTexture = () => {
+  const noise = valueNoise(61, 64);
+  return pixelTexture(128, 256, (u, v) => {
+    const up = 1 - v;
+    const wide = 0.16 + 0.26 * up ** 0.8;
+    const streak = fbm(noise, u * 18, v * 5, 4);
+    const d = Math.abs(u - 0.5) / wide + (streak - 0.5) * (0.5 + up * 1.3);
+    const a = smooth(1.05, 0.35, d) * smooth(1, 0.6, up + (streak - 0.5) * 0.7) * smooth(0.04, 0.4, up);
+    const light = 0.72 + 0.28 * smooth(0.75, 0.25, u) + (streak - 0.5) * 0.25;
+    return [light * 0.95, light * 0.98, light, a * 0.95];
+  });
+};
+// Churned water left on the surface: a broken ring of foam.
+const surgeTexture = () => {
+  const noise = valueNoise(71, 64);
+  return pixelTexture(256, 256, (u, v) => {
+    const d = Math.hypot(u - 0.5, v - 0.5) * 2;
+    const n = 1 - Math.abs(fbm(noise, u * 12, v * 12, 3) - 0.5) * 9; // thin threads
+    const band = smooth(0.3, 0.68, d) * smooth(0.98, 0.72, d);
+    return [0.9, 0.95, 0.97, clamp01(n * 0.9 + 0.12) * band + clamp01(n) * smooth(0.75, 0.1, d) * 0.45];
+  });
+};
 // a soft bright ring that fades to nothing inside and out (shockwaves)
 const ringTexture = () =>
   canvasTexture(256, 256, (g, w) => {
@@ -176,7 +125,7 @@ const oilTexture = () =>
       const gr = g.createRadialGradient(x, y, 0, x, y, rad);
       gr.addColorStop(0, 'rgba(8,10,12,0.5)');
       gr.addColorStop(0.7, 'rgba(20,24,30,0.35)');
-      gr.addColorStop(0.85, `hsla(${Math.floor(r() * 360)},60%,45%,0.18)`);
+      gr.addColorStop(0.85, `hsla(${Math.floor(r() * 360)},50%,40%,0.05)`);
       gr.addColorStop(1, 'rgba(0,0,0,0)');
       g.fillStyle = gr;
       g.fillRect(0, 0, w, w);
@@ -195,20 +144,20 @@ function labelTexture(text, color = '#ffffff') {
   });
 }
 
-// A chart painted on the water: faintly checkered squares tinted by side, crisp anti-aliased grid
+// A chart laid on the water: faintly checkered squares tinted by side, crisp anti-aliased grid
 // lines (drawn into the texture so they stay thicker than one pixel), little ticks where lines
 // cross, and a soft glow round the frame. `pad` squares of margin hold the glow.
 function gridTexture(N, pad, mine) {
   const cell = N > 10 ? 72 : 88;
   const size = Math.round((N + pad * 2) * cell);
   const o = pad * cell; // where the grid starts in the texture
-  const tint = mine ? [20, 90, 140] : [120, 40, 52];
-  const glow = mine ? '120,210,255' : '255,140,110';
+  const tint = mine ? [38, 112, 150] : [128, 52, 54];
+  const glow = mine ? '150,210,235' : '240,150,125';
   const t = canvasTexture(size, size, (g) => {
     g.clearRect(0, 0, size, size);
     // glow outside the frame
     for (let k = 6; k >= 1; k--) {
-      g.strokeStyle = `rgba(${glow},${0.05 * (7 - k) * 0.5})`;
+      g.strokeStyle = `rgba(${glow},${0.012 * (7 - k)})`;
       g.lineWidth = k * 7;
       g.strokeRect(o, o, N * cell, N * cell);
     }
@@ -217,13 +166,13 @@ function gridTexture(N, pad, mine) {
     for (let y = 0; y < N; y++)
       for (let x = 0; x < N; x++) {
         const d = Math.max(Math.abs(x - (N - 1) / 2), Math.abs(y - (N - 1) / 2)) / (N / 2);
-        const a = 0.2 + ((x + y) % 2) * 0.07 + d * 0.06;
+        const a = 0.13 + ((x + y) % 2) * 0.05 + d * 0.04;
         g.fillStyle = `rgba(${tint[0]},${tint[1]},${tint[2]},${a})`;
         g.fillRect(o + x * cell, o + y * cell, cell, cell);
       }
     // grid lines
-    g.strokeStyle = 'rgba(225,242,255,0.5)';
-    g.lineWidth = 2.5;
+    g.strokeStyle = 'rgba(220,236,244,0.42)';
+    g.lineWidth = 2;
     g.beginPath();
     for (let k = 1; k < N; k++) {
       g.moveTo(o + k * cell, o);
@@ -233,8 +182,8 @@ function gridTexture(N, pad, mine) {
     }
     g.stroke();
     // little crosses where the lines meet
-    g.strokeStyle = 'rgba(255,255,255,0.8)';
-    g.lineWidth = 3;
+    g.strokeStyle = 'rgba(240,248,252,0.6)';
+    g.lineWidth = 2.5;
     g.beginPath();
     const s = cell * 0.09;
     for (let y = 1; y < N; y++)
@@ -246,8 +195,8 @@ function gridTexture(N, pad, mine) {
       }
     g.stroke();
     // inner edge
-    g.strokeStyle = `rgba(${glow},0.55)`;
-    g.lineWidth = 4;
+    g.strokeStyle = `rgba(${glow},0.3)`;
+    g.lineWidth = 3;
     g.strokeRect(o + 4, o + 4, N * cell - 8, N * cell - 8);
   });
   t.generateMipmaps = true;
@@ -275,543 +224,143 @@ function frameGeometry(s, w) {
 }
 
 // ---------------------------------------------------------------------
-// ships
-// ---------------------------------------------------------------------
-// Painted steel plating for the hull sides. ExtrudeGeometry maps a side wall's v to the extrude
-// depth, so with HULL_V the canvas runs from the keel (top row) to the deck edge (bottom row):
-// antifouling red below the waterline, grime just above it, plate seams, a row of portholes with
-// rust weeping from them, and a stripe in the fleet's colour under the deck edge.
-const HULL_H = 0.27; // extrude depth (0.24) plus the bevel above and below
-const HULL_V = { repeat: 1 / HULL_H, offset: -(1 - 0.24 - 0.015) / HULL_H };
-function hullTexture(base, stripe, seed, { portholes = true } = {}) {
-  const t = canvasTexture(
-    512,
-    256,
-    (g, w, h) => {
-      const r = seeded(seed);
-      const at = (f) => f * h; // canvas row at a fraction of the hull's height from the keel
-      g.fillStyle = base;
-      g.fillRect(0, 0, w, h);
-      // faint mottling, so a big flat hull isn't one dead colour
-      for (let i = 0; i < 90; i++) {
-        g.globalAlpha = 0.04 + r() * 0.05;
-        g.fillStyle = r() < 0.5 ? '#000' : '#fff';
-        g.fillRect(r() * w, at(0.55) + r() * at(0.45), 30 + r() * 90, 4 + r() * 10);
-      }
-      // grime along the waterline, fading upward
-      const gr = g.createLinearGradient(0, at(0.54), 0, at(0.72));
-      gr.addColorStop(0, 'rgba(30,38,40,0.55)');
-      gr.addColorStop(1, 'rgba(30,38,40,0)');
-      g.globalAlpha = 1;
-      g.fillStyle = gr;
-      g.fillRect(0, at(0.54), w, at(0.18));
-      // below the waterline: antifouling red
-      g.fillStyle = '#6e2620';
-      g.fillRect(0, 0, w, at(0.535));
-      // plate seams
-      g.globalAlpha = 0.28;
-      g.strokeStyle = '#151a1f';
-      g.lineWidth = 1.5;
-      g.beginPath();
-      for (let x = 0; x < w; x += 128) {
-        const j = r() * 3;
-        g.moveTo(x + j, at(0.54));
-        g.lineTo(x + j, h);
-      }
-      g.moveTo(0, at(0.68));
-      g.lineTo(w, at(0.68));
-      g.stroke();
-      g.globalAlpha = 0.18;
-      g.strokeStyle = '#ffffff';
-      g.beginPath();
-      g.moveTo(0, at(0.68) + 2);
-      g.lineTo(w, at(0.68) + 2);
-      g.stroke();
-      // portholes (texels are ~2.6x taller than wide on the hull, so draw them squashed)
-      if (portholes) {
-        for (let x = 10; x < w; x += 32) {
-          const y = at(0.79);
-          g.globalAlpha = 0.5;
-          const rs = g.createLinearGradient(x, y, x, y - at(0.2));
-          rs.addColorStop(0, 'rgba(110,55,25,0.5)');
-          rs.addColorStop(1, 'rgba(110,55,25,0)');
-          g.fillStyle = rs;
-          if (r() < 0.45) g.fillRect(x - 1.5, y - at(0.2), 3, at(0.2));
-          g.globalAlpha = 1;
-          g.fillStyle = '#cfd6db';
-          g.beginPath();
-          g.ellipse(x, y, 4.2, 4.2 / 2.6, 0, 0, Math.PI * 2);
-          g.fill();
-          g.fillStyle = '#141b22';
-          g.beginPath();
-          g.ellipse(x, y, 2.8, 2.8 / 2.6, 0, 0, Math.PI * 2);
-          g.fill();
-        }
-      }
-      // the fleet's stripe under the deck edge, with a thin dark line above it
-      g.globalAlpha = 1;
-      g.fillStyle = stripe;
-      g.fillRect(0, at(0.85), w, at(0.065));
-      g.fillStyle = 'rgba(0,0,0,0.35)';
-      g.fillRect(0, at(0.915), w, 1.5);
-    },
-    { repeat: true },
-  );
-  t.wrapT = THREE.ClampToEdgeWrapping;
-  t.repeat.set(0.8, HULL_V.repeat);
-  t.offset.set(0, HULL_V.offset);
-  return t;
-}
-// the submarine's dark rubber-tiled skin: faint panel lines and a row of limber holes
-function subTexture() {
-  const t = canvasTexture(
-    256,
-    256,
-    (g, w, h) => {
-      const r = seeded(3);
-      g.fillStyle = '#2b3238';
-      g.fillRect(0, 0, w, h);
-      for (let i = 0; i < 60; i++) {
-        g.globalAlpha = 0.05 + r() * 0.05;
-        g.fillStyle = r() < 0.5 ? '#000' : '#9aa4ad';
-        g.fillRect(r() * w, r() * h, 10 + r() * 40, 10 + r() * 40);
-      }
-      g.globalAlpha = 0.3;
-      g.strokeStyle = '#11161a';
-      g.lineWidth = 1;
-      g.beginPath();
-      for (let x = 0; x < w; x += 32) {
-        g.moveTo(x, 0);
-        g.lineTo(x, h);
-      }
-      for (let y = 0; y < h; y += 64) {
-        g.moveTo(0, y);
-        g.lineTo(w, y);
-      }
-      g.stroke();
-      g.globalAlpha = 1;
-    },
-    { repeat: true },
-  );
-  t.repeat.set(1, 3);
-  return t;
-}
-// white hull numbers painted near the bow
-function numberTexture(text) {
-  return canvasTexture(128, 64, (g, w, h) => {
-    g.clearRect(0, 0, w, h);
-    g.font = '900 50px Inter, Arial, sans-serif';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.lineWidth = 4;
-    g.strokeStyle = 'rgba(0,0,0,0.35)';
-    g.strokeText(text, w / 2, h / 2 + 3);
-    g.fillStyle = '#f4f6f8';
-    g.fillText(text, w / 2, h / 2 + 3);
-  });
-}
-function deckTexture(teak) {
-  const t = canvasTexture(
-    512,
-    128,
-    (g, w, h) => {
-      const r = seeded(teak ? 3 : 8);
-      g.fillStyle = teak ? '#a07b52' : '#878e95';
-      g.fillRect(0, 0, w, h);
-      for (let y = 0; y < h; y += teak ? 8 : 16) {
-        g.globalAlpha = 0.18 + r() * 0.15;
-        g.fillStyle = r() < 0.5 ? '#000' : '#fff';
-        g.fillRect(0, y, w, teak ? 7 : 15);
-        g.globalAlpha = 0.5;
-        g.fillStyle = '#2a1d10';
-        g.fillRect(0, y + (teak ? 7 : 15), w, 1);
-        if (teak) for (let x = r() * 120; x < w; x += 90 + r() * 120) g.fillRect(x, y, 1, 7);
-      }
-      if (!teak) {
-        g.globalAlpha = 0.25;
-        for (let x = 0; x < w; x += 6) for (let y = 0; y < h; y += 6) g.fillRect(x, y, 1, 1);
-      }
-      g.globalAlpha = 1;
-    },
-    { repeat: true },
-  );
-  t.repeat.set(2, 6);
-  return t;
-}
-function foamTexture() {
-  return canvasTexture(256, 128, (g, w, h) => {
-    const r = seeded(17);
-    g.clearRect(0, 0, w, h);
-    for (let i = 0; i < 260; i++) {
-      const a = r() * Math.PI * 2;
-      const rr = 0.78 + r() * 0.2;
-      const x = w / 2 + Math.cos(a) * (w / 2) * rr * 0.96;
-      const y = h / 2 + Math.sin(a) * (h / 2) * rr * 0.92;
-      const s = 3 + r() * 9;
-      const gr = g.createRadialGradient(x, y, 0, x, y, s);
-      gr.addColorStop(0, 'rgba(255,255,255,0.75)');
-      gr.addColorStop(1, 'rgba(255,255,255,0)');
-      g.fillStyle = gr;
-      g.fillRect(x - s, y - s, s * 2, s * 2);
-    }
-  });
-}
-
-const MAT = {
-  hullPlain: std('#6c7883', { roughness: 0.55, metalness: 0.35 }),
-  hullDark: std('#3a434c', { roughness: 0.55, metalness: 0.35 }),
-  boot: std('#8f2a22', { roughness: 0.7 }),
-  deck: std('#ffffff', { map: deckTexture(false), roughness: 0.8 }),
-  teak: std('#ffffff', { map: deckTexture(true), roughness: 0.85, metalness: 0 }),
-  super: std('#c3cad0', { roughness: 0.45, metalness: 0.25 }),
-  dark: std('#2a3036', { roughness: 0.5, metalness: 0.5 }),
-  gun: std('#56606a', { roughness: 0.38, metalness: 0.6 }),
-  glass: std('#1c2a36', { roughness: 0.08, metalness: 0.85 }),
-  white: std('#eef1f3', { roughness: 0.45 }),
-  lifeboat: std('#ee7a2c', { roughness: 0.55, metalness: 0 }),
-  rail: new THREE.LineBasicMaterial({ color: '#dfe5ea', transparent: true, opacity: 0.85 }),
-  navRed: new THREE.MeshBasicMaterial({ color: new THREE.Color(10, 0.6, 0.4), toneMapped: false }),
-  navGreen: new THREE.MeshBasicMaterial({ color: new THREE.Color(0.6, 10, 1.4), toneMapped: false }),
-  navWhite: new THREE.MeshBasicMaterial({ color: new THREE.Color(9, 8.5, 7), toneMapped: false }),
-  foam: new THREE.MeshBasicMaterial({ map: foamTexture(), transparent: true, opacity: 0.8, depthWrite: false }),
-  red: std('#c0392b', { roughness: 0.6 }),
-  sub: std('#ffffff', { map: subTexture(), roughness: 0.5, metalness: 0.3 }),
-};
-// Each fleet's paint: a haze-grey hull (white for the cutter) with a stripe in the fleet's colour,
-// and the same colour on funnel bands and the submarine's sail. Built once per colour.
-const fleetCache = new Map();
-function fleetMats(color) {
-  let f = fleetCache.get(color);
-  if (!f) {
-    const seed = 1 + fleetCache.size * 7;
-    f = {
-      hull: std('#ffffff', { map: hullTexture('#5d6a75', color, seed), roughness: 0.6, metalness: 0.2 }),
-      cutter: std('#ffffff', { map: hullTexture('#e8ecef', color, seed + 1), roughness: 0.5, metalness: 0.1 }),
-      band: std(color, { roughness: 0.5, metalness: 0.1 }),
-    };
-    fleetCache.set(color, f);
-    share(...Object.values(f));
-  }
-  return f;
-}
-const HULL_NUMBERS = { flagship: '01', dreadnought: '24', frigate: '47', cutter: '63', submarine: '', patrol: '88' };
-const numberTextures = {};
-const numberMat = (id) => {
-  if (!numberTextures[id]) {
-    numberTextures[id] = new THREE.MeshStandardMaterial({ map: numberTexture(HULL_NUMBERS[id]), transparent: true, roughness: 0.6, metalness: 0, depthWrite: false });
-    share(numberTextures[id]);
-  }
-  return numberTextures[id];
-};
-const lifeboatGeo = new THREE.CapsuleGeometry(0.022, 0.09, 4, 10).rotateZ(Math.PI / 2);
-const navGeo = new THREE.SphereGeometry(0.016, 8, 6);
-
-// Geometries, materials and textures used by many objects at once. disposeTree() frees
-// everything else an object owns (a ship's hull and flag, a board's labels, a ghost's squares)
-// and leaves these alone.
-const SHARED = new WeakSet();
-const share = (...xs) => xs.forEach((x) => SHARED.add(x));
-share(navGeo, lifeboatGeo, ...Object.values(MAT));
-function disposeTree(root) {
-  root.traverse((o) => {
-    // sprites all share one built-in quad, so only their materials are theirs
-    if (o.geometry && !o.isSprite && !SHARED.has(o.geometry)) o.geometry.dispose();
-    for (const m of [o.material].flat()) {
-      if (!m || SHARED.has(m)) continue;
-      if (m.map && !SHARED.has(m.map)) m.map.dispose();
-      m.dispose();
-    }
-  });
-}
-
-function hullShape(L, W, bow = 0.32, sh = new THREE.Shape()) {
-  const x0 = -L / 2, x1 = L / 2;
-  sh.moveTo(x0 + 0.04, -W / 2);
-  sh.lineTo(x1 - L * bow, -W / 2);
-  sh.quadraticCurveTo(x1 - L * 0.08, -W * 0.42, x1, 0);
-  sh.quadraticCurveTo(x1 - L * 0.08, W * 0.42, x1 - L * bow, W / 2);
-  sh.lineTo(x0 + 0.04, W / 2);
-  sh.quadraticCurveTo(x0 - 0.02, W * 0.3, x0 - 0.02, 0);
-  sh.quadraticCurveTo(x0 - 0.02, -W * 0.3, x0 + 0.04, -W / 2);
-  return sh;
-}
-function hullGeometry(L, W, H, bow = 0.32) {
-  const sh = hullShape(L, W, bow);
-  const g = new THREE.ExtrudeGeometry(sh, { depth: H, bevelEnabled: true, bevelThickness: 0.015, bevelSize: 0.015, bevelSegments: 2, curveSegments: 10 });
-  g.rotateX(-Math.PI / 2); // extrude upward; shape's y becomes -z (symmetric)
-  return g;
-}
-
-function turret(scale = 1, barrels = 2, roof = null) {
-  const g = new THREE.Group();
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.075 * scale, 0.085 * scale, 0.045 * scale, 18), MAT.gun);
-  base.position.y = 0.022 * scale;
-  const house = new THREE.Mesh(new RoundedBoxGeometry(0.15 * scale, 0.06 * scale, 0.12 * scale, 2, 0.015 * scale), MAT.gun);
-  house.position.set(0.01 * scale, 0.07 * scale, 0);
-  g.add(base, house);
-  // a roof painted in the fleet's colour, as navies did so their own aircraft could tell ships apart
-  if (roof) {
-    const r = new THREE.Mesh(new RoundedBoxGeometry(0.13 * scale, 0.008, 0.1 * scale, 1, 0.003), roof);
-    r.position.set(0.01 * scale, 0.1 * scale + 0.003, 0);
-    g.add(r);
-  }
-  for (let k = 0; k < barrels; k++) {
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.011 * scale, 0.013 * scale, 0.2 * scale, 8), MAT.dark);
-    b.rotation.z = -Math.PI / 2 + 0.08;
-    b.position.set(0.17 * scale, 0.075 * scale, (k - (barrels - 1) / 2) * 0.04 * scale);
-    g.add(b);
-  }
-  return g;
-}
-
-function box(w, h, d, mat, x, y, z, r = 0.012) {
-  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w / 3, h / 3, d / 3)), mat);
-  m.position.set(x, y + h / 2, z);
-  return m;
-}
-function cyl(r1, r2, h, mat, x, y, z, seg = 14) {
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(r1, r2, h, seg), mat);
-  m.position.set(x, y + h / 2, z);
-  return m;
-}
-
-// A ship lying along +x (bow at +x), centred on the origin, waterline at y = 0.
-export function buildShip(id, flagColor = '#ffffff') {
-  const len = SHIPS[id].len;
-  const L = len * 0.94;
-  const g = new THREE.Group();
-  const add = (...ms) => ms.forEach((m) => g.add(m));
-  const deckY = 0.11;
-  const paint = fleetMats(flagColor);
-  const funnels = [];
-  const radars = [];
-  // funnels: grey stack, a band in the fleet's colour, a black cap
-  const funnel = (x, r, h) => {
-    add(cyl(r * 0.85, r, h, MAT.super, x, deckY + 0.1, 0));
-    add(cyl(r * 0.865, r * 0.88, h * 0.16, paint.band, x, deckY + 0.1 + h * 0.62, 0));
-    add(cyl(r * 0.87, r * 0.87, 0.04, MAT.dark, x, deckY + 0.1 + h - 0.02, 0));
-    funnels.push(new THREE.Vector3(x, deckY + 0.14 + h, 0));
-  };
-  // orange lifeboats slung along both sides of the superstructure
-  const lifeboats = (xs, z, y) => {
-    for (const s of [-1, 1])
-      for (const x of xs) {
-        const b = new THREE.Mesh(lifeboatGeo, MAT.lifeboat);
-        b.position.set(x, deckY + y, s * z);
-        add(b);
-      }
-  };
-  // foam lapping round the hull at the waterline
-  const foam = new THREE.Mesh(new THREE.PlaneGeometry(L + 0.24, (id === 'patrol' ? 0.5 : 0.66) + 0.16).rotateX(-Math.PI / 2), MAT.foam);
-  foam.position.y = 0.012;
-  foam.renderOrder = 1;
-  foam.userData.foam = true;
-  add(foam);
-  if (id === 'submarine') {
-    const hull = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, L - 0.36, 8, 18), MAT.sub);
-    hull.rotation.z = Math.PI / 2;
-    hull.scale.set(1, 1, 0.85);
-    hull.position.y = -0.04;
-    const deck = box(L * 0.7, 0.03, 0.14, MAT.sub, 0, 0.1, 0);
-    const tower = box(0.36, 0.2, 0.12, MAT.sub, -0.05, 0.12, 0, 0.04);
-    const band = box(0.365, 0.035, 0.125, paint.band, -0.05, 0.26, 0, 0.01);
-    // hydroplanes at the stern
-    const planes = box(0.12, 0.012, 0.42, MAT.sub, -L / 2 + 0.16, -0.02, 0);
-    const fin = box(0.24, 0.015, 0.36, MAT.sub, -0.02, 0.26, 0);
-    const scope = cyl(0.008, 0.008, 0.18, MAT.dark, 0.03, 0.32, 0, 6);
-    const scope2 = cyl(0.008, 0.008, 0.12, MAT.dark, -0.08, 0.32, 0, 6);
-    const rudder = box(0.1, 0.18, 0.012, MAT.sub, -L / 2 + 0.05, -0.03, 0);
-    add(hull, deck, tower, band, fin, scope, scope2, rudder, planes);
-    const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.12, 0.07), new THREE.MeshStandardMaterial({ color: flagColor, side: THREE.DoubleSide }));
-    flag.position.set(-0.03 - 0.06, 0.47, 0);
-    const pole = cyl(0.004, 0.004, 0.2, MAT.dark, -0.03, 0.32, 0, 5);
-    add(flag, pole);
-  } else {
-    const W = id === 'patrol' ? 0.5 : id === 'flagship' ? 0.7 : 0.62;
-    const hull = new THREE.Mesh(hullGeometry(L, W, 0.24), id === 'cutter' ? paint.cutter : paint.hull);
-    hull.position.y = -0.13;
-    const boot = new THREE.Mesh(hullGeometry(L * 1.006, W * 1.02, 0.05), MAT.boot);
-    boot.position.y = -0.04;
-    const deck = new THREE.Mesh(hullGeometry(L * 0.97, W * 0.93, 0.01), id === 'flagship' || id === 'dreadnought' ? MAT.teak : MAT.deck);
-    deck.position.y = deckY;
-    // a low bulwark round the deck edge
-    const rim = hullShapeRing(L, W);
-    rim.position.y = deckY - 0.005;
-    add(hull, boot, deck, rim);
-    // guard rails round the deck: a top rail and stanchions
-    {
-      const pts = hullShape(L * 0.95, W * 0.88).getSpacedPoints(Math.round(L * 22));
-      const seg = [];
-      const top = deckY + 0.075;
-      for (let k = 0; k < pts.length - 1; k++) {
-        const a = pts[k], b = pts[k + 1];
-        seg.push(a.x, top, -a.y, b.x, top, -b.y);
-        if (k % 2 === 0) seg.push(a.x, deckY + 0.035, -a.y, a.x, top, -a.y);
-      }
-      const rg = new THREE.BufferGeometry();
-      rg.setAttribute('position', new THREE.Float32BufferAttribute(seg, 3));
-      add(new THREE.LineSegments(rg, MAT.rail));
-    }
-    // hull numbers on both bows
-    if (HULL_NUMBERS[id]) {
-      const nx = Math.min(L * 0.16, L / 2 - L * 0.32 - 0.08);
-      for (const s of [-1, 1]) {
-        const n = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.1), numberMat(id));
-        n.position.set(nx, 0.06, s * (W / 2 + 0.017));
-        if (s < 0) n.rotation.y = Math.PI;
-        n.castShadow = false;
-        n.userData.decal = true;
-        add(n);
-      }
-    }
-    // navigation lights: red to port, green to starboard
-    const port = new THREE.Mesh(navGeo, MAT.navRed);
-    port.position.set(L * 0.05, deckY + 0.06, -W / 2 + 0.02);
-    const stbd = new THREE.Mesh(navGeo, MAT.navGreen);
-    stbd.position.set(L * 0.05, deckY + 0.06, W / 2 - 0.02);
-    add(port, stbd);
-    if (id === 'cutter') {
-      const stripe = box(0.05, 0.16, W + 0.012, MAT.red, L * 0.22, -0.05, 0, 0.004);
-      stripe.rotation.y = 0;
-      add(stripe);
-    }
-    const mast = (x, h = 0.5) => {
-      add(cyl(0.012, 0.016, h, MAT.dark, x, deckY, 0, 8));
-      add(box(0.02, 0.012, 0.18, MAT.dark, x, deckY + h * 0.72, 0));
-      // a radar aerial that turns on the masthead
-      const radar = new THREE.Group();
-      radar.position.set(x, deckY + h - 0.02, 0);
-      radar.add(box(0.035, 0.03, 0.16, MAT.super, 0, 0, 0, 0.008));
-      radar.rotation.y = Math.random() * 6;
-      radars.push(radar);
-      add(radar);
-      const light = new THREE.Mesh(navGeo, MAT.navWhite);
-      light.position.set(x, deckY + h + 0.04, 0);
-      add(light);
-      const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 0.085), new THREE.MeshStandardMaterial({ color: flagColor, side: THREE.DoubleSide, roughness: 0.8 }));
-      flag.position.set(x - 0.08, deckY + h + 0.02, 0);
-      add(flag);
-      return radar;
-    };
-    const t = (x, s = 1, rot = 0, barrels = 2) => {
-      const tu = turret(s, barrels, paint.band);
-      tu.position.set(x, deckY, 0);
-      tu.rotation.y = rot;
-      add(tu);
-    };
-    if (id === 'flagship') {
-      t(L * 0.36, 1.25, 0, 3);
-      t(L * 0.22, 1.25, 0, 3);
-      t(-L * 0.36, 1.25, Math.PI, 3);
-      add(box(0.62, 0.12, 0.42, MAT.super, -0.05, deckY, 0));
-      add(box(0.36, 0.12, 0.34, MAT.super, 0.04, deckY + 0.12, 0));
-      add(box(0.2, 0.1, 0.28, MAT.super, 0.08, deckY + 0.24, 0));
-      add(box(0.205, 0.03, 0.285, MAT.glass, 0.08, deckY + 0.3, 0, 0.005));
-      funnel(-0.28, 0.08, 0.3);
-      funnel(-0.48, 0.07, 0.26);
-      mast(0.1, 0.62);
-      lifeboats([-0.3, -0.12], 0.245, 0.08);
-      for (const s of [-1, 1]) for (const x of [-0.7, -0.1, 0.5]) add(cyl(0.03, 0.03, 0.04, MAT.gun, x, deckY, s * 0.27, 10));
-    } else if (id === 'dreadnought') {
-      t(L * 0.34, 1.1);
-      t(L * 0.18, 1.1);
-      t(-L * 0.34, 1.1, Math.PI);
-      add(box(0.5, 0.12, 0.38, MAT.super, -0.06, deckY, 0));
-      add(box(0.26, 0.11, 0.3, MAT.super, 0.04, deckY + 0.12, 0));
-      add(box(0.265, 0.03, 0.305, MAT.glass, 0.04, deckY + 0.2, 0, 0.005));
-      funnel(-0.24, 0.095, 0.3);
-      mast(0.02, 0.55);
-      lifeboats([-0.22], 0.225, 0.08);
-    } else if (id === 'frigate' || id === 'cutter') {
-      t(L * 0.3, 0.9, 0, 1);
-      add(box(0.6, 0.12, 0.36, id === 'cutter' ? MAT.white : MAT.super, -0.08, deckY, 0));
-      add(box(0.28, 0.1, 0.3, id === 'cutter' ? MAT.white : MAT.super, 0.06, deckY + 0.12, 0));
-      add(box(0.285, 0.03, 0.305, MAT.glass, 0.06, deckY + 0.18, 0, 0.005));
-      funnel(-0.24, 0.075, 0.2);
-      lifeboats([-0.2], 0.215, 0.07);
-      if (id === 'frigate') for (const s of [-1, 1]) add(box(0.18, 0.06, 0.08, MAT.gun, -L * 0.33, deckY, s * 0.12));
-      else add(box(0.3, 0.02, 0.4, MAT.dark, -L * 0.33, deckY, 0)); // helipad
-      mast(0.0, 0.5);
-    } else if (id === 'patrol') {
-      add(box(0.36, 0.13, 0.3, MAT.super, -0.08, deckY, 0));
-      add(box(0.365, 0.035, 0.305, MAT.glass, -0.08, deckY + 0.09, 0, 0.005));
-      t(L * 0.3, 0.7, 0, 1);
-      mast(-0.08, 0.36);
-      add(box(0.18, 0.05, 0.12, MAT.white, -L * 0.36, deckY, 0)); // dinghy
-    }
-  }
-  g.traverse((m) => {
-    if (m.isMesh && !m.userData.decal) {
-      m.castShadow = true;
-      m.receiveShadow = true;
-    }
-  });
-  g.userData = { id, len, funnels, radars, beam: id === 'submarine' ? 0.3 : id === 'patrol' ? 0.5 : id === 'flagship' ? 0.7 : 0.62 };
-  return g;
-}
-
-// a thin raised rim following the hull outline
-function hullShapeRing(L, W) {
-  const outer = hullShape(L * 0.985, W * 0.97);
-  outer.holes.push(hullShape(L * 0.95, W * 0.86, 0.32, new THREE.Path()));
-  const geo = new THREE.ExtrudeGeometry(outer, { depth: 0.04, bevelEnabled: false, curveSegments: 10 });
-  geo.rotateX(-Math.PI / 2);
-  const m = new THREE.Mesh(geo, MAT.hullPlain);
-  m.castShadow = true;
-  return m;
-}
-
-// ---------------------------------------------------------------------
 // particles: fire, smoke, spray, flashes (sprites, recycled)
 // ---------------------------------------------------------------------
+// Colours a flame passes through as it burns out: white-gold, orange, dull red.
+const FLAME = [[3.8, 2, 0.6], [3.2, 0.95, 0.12], [0.9, 0.1, 0.01]];
+// On Low nothing is tone mapped after blending, so the same flame has to start out redder and dimmer.
+const FLAME_LOW = [[1.5, 0.46, 0.05], [1.1, 0.18, 0.01], [0.4, 0.02, 0]];
 class Particles {
   constructor(scene) {
     this.scene = scene;
     this.live = [];
-    // one pool per kind, so a recycled sprite keeps its texture and blending (no material rebuild)
-    this.pool = { fire: [], flash: [], smoke: [], spray: [] };
-    this.tex = {
-      fire: glowTexture('rgba(255,240,180,1)', 'rgba(255,120,20,0.7)'),
-      flash: glowTexture('rgba(255,255,230,1)', 'rgba(255,170,60,0.8)'),
-      smoke: puffTexture(),
-      spray: glowTexture('rgba(255,255,255,0.95)', 'rgba(210,235,255,0.6)'),
+    this.flame = FLAME;
+    // Each kind has a few drawings of itself, and a pool per drawing, so a recycled sprite keeps
+    // its texture and blending (no material rebuild).
+    this.kinds = {
+      fire: [101, 102, 103].map(flameTexture),
+      ball: [111, 112].map(puffTexture), // burning gas in an explosion
+      flash: [glowTexture('rgba(255,250,225,1)', 'rgba(255,165,60,0.55)')],
+      smoke: [121, 122, 123].map(puffTexture),
+      spray: [sprayTexture()],
+      plume: [plumeTexture()],
     };
+    this.pool = Object.fromEntries(Object.entries(this.kinds).map(([k, v]) => [k, v.map(() => [])]));
   }
-  spawn(kind, pos, { vel = [0, 0, 0], life = 1, size = [0.3, 0.6], color = 0xffffff, opacity = 1, gravity = 0, spin = 0 } = {}) {
+  // `stretch` is height over width; `flame` runs through the FLAME colours; `to` is a colour to
+  // fade to; `turn` how far the drawing may be rotated.
+  spawn(kind, pos, { vel = [0, 0, 0], life = 1, size = [0.3, 0.6], color = 0xffffff, to = null, opacity = 1, gravity = 0, drag = 0, spin = 0, stretch = 1, flame = false, turn = 0.5, fadeIn = 0.12 } = {}) {
     if (this.live.length > 900) return;
-    const additive = kind === 'fire' || kind === 'flash';
-    let sp = this.pool[kind].pop();
+    const glows = kind === 'fire' || kind === 'flash' || kind === 'ball';
+    const n = Math.floor(Math.random() * this.kinds[kind].length);
+    let sp = this.pool[kind][n].pop();
     if (!sp) {
-      sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.tex[kind], transparent: true, depthWrite: false, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending }));
-      sp.userData.kind = kind;
+      sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.kinds[kind][n], transparent: true, depthWrite: false, blending: glows ? THREE.AdditiveBlending : THREE.NormalBlending }));
+      if (kind === 'plume' || kind === 'fire') sp.center.set(0.5, 0.06); // stands on its foot
+      sp.userData = { kind, n };
     }
-    sp.material.color.set(color);
-    if (additive) sp.material.color.multiplyScalar(6); // bright enough to glow
-    sp.material.rotation = Math.random() * 6;
+    const m = sp.material;
+    m.color.set(color);
+    if (glows && !flame) m.color.multiplyScalar(5); // bright enough to glow
+    m.rotation = (Math.random() - 0.5) * 2 * turn;
+    m.opacity = 0;
     sp.position.copy(pos);
-    sp.renderOrder = additive ? 3 : 2;
+    sp.scale.set(size[0], size[0] * stretch, 1);
+    sp.renderOrder = glows ? 4 : 3;
     this.scene.add(sp);
-    this.live.push({ sp, vel: new THREE.Vector3(...vel), life, age: 0, size, opacity, gravity, spin });
+    this.live.push({ sp, vel: new THREE.Vector3(...vel), life, age: 0, size, opacity, gravity, drag, spin, stretch, flame, fadeIn, from: to == null ? null : m.color.clone(), to: to == null ? null : new THREE.Color(to) });
   }
   update(dt) {
     this.live = this.live.filter((p) => {
       p.age += dt;
       const k = p.age / p.life;
+      const m = p.sp.material;
       if (k >= 1) {
         this.scene.remove(p.sp);
-        this.pool[p.sp.userData.kind].push(p.sp);
+        this.pool[p.sp.userData.kind][p.sp.userData.n].push(p.sp);
         return false;
       }
       p.vel.y -= p.gravity * dt;
+      if (p.drag) p.vel.multiplyScalar(Math.exp(-p.drag * dt));
       p.sp.position.addScaledVector(p.vel, dt);
-      const s = p.size[0] + (p.size[1] - p.size[0]) * k;
-      p.sp.scale.set(s, s, 1);
-      p.sp.material.opacity = p.opacity * (k < 0.15 ? k / 0.15 : 1 - (k - 0.15) / 0.85);
-      p.sp.material.rotation += p.spin * dt;
+      const s = lerp(p.size[0], p.size[1], p.drag ? 1 - (1 - k) ** 2 : k);
+      p.sp.scale.set(s, s * p.stretch, 1);
+      m.opacity = p.opacity * (k < p.fadeIn ? k / p.fadeIn : 1 - ((k - p.fadeIn) / (1 - p.fadeIn)) ** 1.4);
+      m.rotation += p.spin * dt;
+      if (p.flame) {
+        const i = k < 0.45 ? 0 : 1, f = k < 0.45 ? k / 0.45 : (k - 0.45) / 0.55;
+        m.color.setRGB(...[0, 1, 2].map((c) => lerp(this.flame[i][c], this.flame[i + 1][c], f)));
+      } else if (p.to) m.color.lerpColors(p.from, p.to, k);
       return true;
     });
   }
 }
+
+// Land: a dome worn into ridges and gullies, coloured by height and slope (wet rock and sand at
+// the water, scrub above, bare stone where it is steep).
+function islandGeometry(s, seed) {
+  const noise = valueNoise(seed, 32);
+  const rings = 32, around = 96;
+  const pos = [], col = [], idx = [];
+  const high = (a, r) => {
+    const x = Math.cos(a) * r, y = Math.sin(a) * r;
+    const coast = 0.72 + 0.34 * fbm(noise, 6 + Math.cos(a) * 1.7, 6 + Math.sin(a) * 1.7, 3);
+    const q = r / coast;
+    const ridge = 1 - Math.abs(fbm(noise, 9 + x * 2.1, 9 + y * 2.1, 4) - 0.5) * 2.4;
+    const dome = Math.max(-0.12, 1 - q ** 1.7);
+    return s * 0.5 * (dome * (0.3 + 0.6 * ridge * smooth(1, 0.3, q)) + (fbm(noise, 3 + x * 9, 3 + y * 9, 3) - 0.5) * 0.09 * smooth(1.1, 0.8, q));
+  };
+  const c = new THREE.Color();
+  for (let i = 0; i <= rings; i++)
+    for (let j = 0; j < around; j++) {
+      const a = (j / around) * Math.PI * 2, r = (i / rings) * 1.12;
+      const h = high(a, r);
+      pos.push(Math.cos(a) * r * s, h, Math.sin(a) * r * s * 0.72);
+      const steep = Math.abs(high(a, r + 0.03) - h) / (0.03 * s) + Math.abs(high(a + 0.05, r) - h) / (0.05 * s * Math.max(r, 0.1));
+      const n = fbm(noise, 2 + Math.cos(a) * r * 14, 2 + Math.sin(a) * r * 14, 3);
+      const k = h / s;
+      if (k < 0.012) c.set('#3a362e');
+      else if (k < 0.045) c.set('#8d7f62');
+      else c.set(steep + n * 1.1 > 1.3 ? '#67604f' : n > 0.5 ? '#3c4a2a' : '#4b5631');
+      c.multiplyScalar(0.7 + n * 0.55);
+      col.push(c.r, c.g, c.b);
+      if (i < rings) {
+        const p = i * around + j, q = i * around + ((j + 1) % around);
+        idx.push(p, q, p + around, q, q + around, p + around);
+      }
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+// Paint a geometry one colour through its vertices, ready to merge with others.
+function tinted(geo, color, x = 0, y = 0, z = 0) {
+  const g = (geo.index ? geo.toNonIndexed() : geo).translate(x, y, z);
+  const c = new THREE.Color(color);
+  g.setAttribute('color', new THREE.Float32BufferAttribute(Array.from({ length: g.attributes.position.count }, () => [c.r, c.g, c.b]).flat(), 3));
+  g.deleteAttribute('uv');
+  return g;
+}
+const lathe = (points, seg = 14) => new THREE.LatheGeometry(points.map(([x, y]) => new THREE.Vector2(x, y)), seg);
+// A moored can buoy: weedy waterline, painted body, a dark cage and cap on top.
+const canBuoy = (paint) =>
+  mergeGeometries([
+    tinted(lathe([[0.058, -0.06], [0.07, -0.02], [0.072, 0.012]]), '#2a2d22'),
+    tinted(lathe([[0.072, 0.012], [0.07, 0.05], [0.045, 0.085], [0.03, 0.09]]), paint),
+    tinted(new THREE.CylinderGeometry(0.018, 0.03, 0.055, 8), '#2b3035', 0, 0.115, 0),
+    tinted(new THREE.CylinderGeometry(0.024, 0.024, 0.01, 10), paint, 0, 0.147, 0),
+  ]);
+// The pegs that mark shots: a spar buoy with a ball on its staff, easy to read from high up.
+const sparBuoy = (paint) =>
+  mergeGeometries([
+    tinted(lathe([[0.0005, -0.05], [0.085, -0.03], [0.1, 0.01], [0.092, 0.05], [0.04, 0.075], [0.02, 0.08]], 18), paint),
+    tinted(new THREE.TorusGeometry(0.099, 0.012, 6, 20).rotateX(Math.PI / 2), '#23282c', 0, 0.012, 0),
+    tinted(new THREE.CylinderGeometry(0.014, 0.02, 0.13, 8), '#30363b', 0, 0.135, 0),
+    tinted(new THREE.SphereGeometry(0.05, 14, 10), paint, 0, 0.225, 0),
+  ]);
 
 // ---------------------------------------------------------------------
 // the scene
@@ -850,18 +399,18 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, high ? 2 : 1.5));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.9;
+  renderer.toneMappingExposure = 0.82;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.domElement.className = 'bs-gl';
   container.append(renderer.domElement);
 
   const scene = new THREE.Scene();
-  const fog = new THREE.Fog('#c6d9e5', 50, 190);
+  const fog = new THREE.Fog('#9fb8c8', 38, 210);
   scene.fog = fog;
 
-  // the sun sits behind the viewer's left shoulder: ships lit from the front, deep blue sea ahead
-  const sunDir = new THREE.Vector3(-0.55, 0.62, 0.56).normalize();
+  // a mid-morning sun low on the viewer's left: long shadows, one bright side and one dark
+  const sunDir = new THREE.Vector3(-0.64, 0.52, 0.42).normalize();
   // the sky's clouds drift with TSL's global `time` (seconds since the renderer started)
   const makeSky = () => {
     const sky = new SkyMesh();
@@ -880,7 +429,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
   const sky = makeSky();
   // the sky seen behind the boards is a touch deeper than the one that lights them, so the bright
   // horizon doesn't wash the bloom over everything at low camera angles
-  sky.material.colorNode = sky.material.colorNode.mul(vec4(0.8, 0.84, 0.9, 1));
+  sky.material.colorNode = sky.material.colorNode.mul(vec4(0.5, 0.56, 0.62, 1));
   scene.add(sky);
   // light the scene with the sky itself (a second sky, baked once into a PMREM environment map)
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -891,33 +440,31 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
   envSky.geometry.dispose();
   envSky.material.dispose();
   scene.environment = envTarget.texture;
-  scene.environmentIntensity = 0.5;
+  scene.environmentIntensity = 0.12; // the sun does most of the work, or nothing casts a shadow
 
   const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 2000);
   camera.layers.enable(OVERLAY); // labels and grid lines: seen by the camera, kept out of reflections
-  scene.add(new THREE.HemisphereLight('#d9ecff', '#1b3c55', 0.45));
-  const sun = new THREE.DirectionalLight('#fff0d6', 3.1);
+  scene.add(new THREE.HemisphereLight('#c3d9ee', '#16384a', 0.55));
+  const sun = new THREE.DirectionalLight('#ffe6c0', 7.5);
   sun.castShadow = true;
   sun.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024);
-  sun.shadow.bias = -0.0005;
-  sun.shadow.normalBias = 0.02;
-  sun.shadow.radius = 3;
+  sun.shadow.bias = -0.0004;
+  sun.shadow.normalBias = 0.012;
+  sun.shadow.radius = 2;
   scene.add(sun, sun.target);
   const flashLight = new THREE.PointLight('#ffb050', 0, 10, 1.6);
   scene.add(flashLight);
 
-  // ocean: real reflections on High, a cheaper shiny surface on Low
-  // The reflective sea samples its normals at world scale (the texture's repeat must stay 1:
-  // TSL texture nodes honour texture.repeat, the old GLSL Water ignored it). The Low surface
-  // tiles its own copy 18 times.
-  const normals = waterNormals();
-  const lowNormals = normals.clone();
-  lowNormals.repeat.set(18, 18);
+  // ocean: the full wave shader with reflections on High, a cheaper shiny surface on Low (which
+  // tiles its own copy of the waves)
+  const waves = waveTexture();
+  const lowWaves = waves.clone();
+  lowWaves.repeat.set(75, 75);
   let water = null;
   function makeWater() {
     if (water) {
       scene.remove(water);
-      if (water.isWaterMesh) water.dispose();
+      if (water.isSea) water.dispose();
       else {
         water.material.dispose();
         water.geometry.dispose();
@@ -925,28 +472,32 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     }
     const geo = new THREE.PlaneGeometry(600, 600);
     if (high) {
-      water = new Sea(
-        geo,
-        {
-          resolutionScale: 0.5,
-          waterNormals: normals,
-          sunDirection: sunDir.clone(),
-          sunColor: 0xfff2dc,
-          waterColor: 0x08405f,
-          shallowColor: 0x1b8aa3,
-          distortionScale: 3.6,
-          size: 2.2,
-        },
-        camera,
-      );
+      water = new Sea(geo, { waves, sunDirection: sunDir, camera });
     } else {
-      water = new THREE.Mesh(geo, new THREE.MeshPhysicalMaterial({ color: '#0f5d84', roughness: 0.1, metalness: 0.05, normalMap: lowNormals, normalScale: new THREE.Vector2(0.4, 0.4), clearcoat: 1, clearcoatRoughness: 0.1 }));
+      water = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: '#0a3a4e', roughness: 0.22, metalness: 0.1, normalMap: lowWaves, normalScale: new THREE.Vector2(0.55, 0.55) }));
       water.receiveShadow = true;
     }
     water.rotation.x = -Math.PI / 2;
     scene.add(water);
   }
   makeWater();
+  // the Sea doesn't take shadows itself: a see-through sheet over the boards catches the ships'
+  const shade = new THREE.Mesh(new THREE.PlaneGeometry(44, 60).rotateX(-Math.PI / 2), new THREE.ShadowMaterial({ color: '#000a12', opacity: 0.62, depthWrite: false }));
+  shade.position.y = 0.008;
+  shade.receiveShadow = true;
+  shade.visible = high;
+  shade.layers.set(OVERLAY);
+  scene.add(shade);
+  // foam lapping round the hulls: lace that crowds the plating and breaks up away from it
+  const lapFoam = new THREE.MeshBasicNodeMaterial({ color: '#c9d6da', transparent: true, depthWrite: false, side: THREE.DoubleSide });
+  {
+    const at = uv();
+    const lace = texture(foamLace(), vec2(at.x.mul(0.55).add(time.mul(0.012)), at.y.mul(0.13).sub(time.mul(0.01)))).r;
+    const wash = texture(waves, vec2(at.x.mul(0.21).sub(time.mul(0.03)), time.mul(0.02))).a; // the swell rising and falling along the side
+    const reach = wash.mul(0.8).add(0.15);
+    lapFoam.opacityNode = smoothstep(at.y.sub(reach).add(0.72), at.y.sub(reach).add(1.3), lace.add(0.2)).mul(at.y.oneMinus()).mul(0.75);
+  }
+  share(lapFoam);
 
   // bloom makes fire, flashes and lamps glow (High only): a 4x MSAA half-float scene pass plus
   // bloom, tone mapped and converted to sRGB once at the end (the pipeline's output transform).
@@ -967,18 +518,20 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     pipeNodes = [glow, scenePass];
   }
 
-  // distant islands for depth
+  const surgeTex = surgeTexture();
+  // distant islands, with surf along the shore
   {
-    const r = seeded(4);
-    const rock = std('#6f6a5e', { flatShading: true, roughness: 0.95, metalness: 0 });
-    const green = std('#3f6b38', { flatShading: true, roughness: 0.95, metalness: 0 });
-    for (const [x, z, s] of [[-38, -46, 5], [30, -52, 7], [52, -18, 4], [-55, 6, 4.5]]) {
-      const isl = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1).scale(s, s * 0.45, s * 0.7), rock);
-      isl.position.set(x, -s * 0.12, z);
-      isl.rotation.y = r() * 6;
-      const top = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1).scale(s * 0.75, s * 0.3, s * 0.5), green);
-      top.position.set(x + 0.3, s * 0.18, z);
-      scene.add(isl, top);
+    const land = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, metalness: 0 });
+    const surf = new THREE.MeshBasicMaterial({ map: surgeTex, color: '#c4d2d6', transparent: true, opacity: 0.55, depthWrite: false });
+    for (const [k, [x, z, s, turn]] of [[-38, -46, 9, 0.4], [30, -54, 12, 2.2], [54, -20, 8, 4], [-57, 4, 8, 5.2], [4, -92, 17, 1]].entries()) {
+      const isl = new THREE.Mesh(islandGeometry(s, 40 + k), land);
+      isl.position.set(x, -0.06 * s * 0.5, z);
+      isl.rotation.y = turn;
+      const wash = new THREE.Mesh(new THREE.PlaneGeometry(s * 2.5, s * 1.85).rotateX(-Math.PI / 2), surf);
+      wash.position.set(x, 0.02, z);
+      wash.rotation.y = turn;
+      wash.layers.set(OVERLAY);
+      scene.add(isl, wash);
     }
   }
   // a lighthouse on the north-west island, its lamp flashing every few seconds
@@ -1002,7 +555,8 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     lamp.position.y = 3.82;
     lighthouse.add(gallery, lampHouse, roof, lamp);
     lighthouse.userData.lamp = lamp;
-    lighthouse.position.set(-38.6, 2.1, -46.2);
+    lighthouse.position.set(-37.2, 2.3, -44.6);
+    lighthouse.scale.setScalar(0.8);
     lighthouse.traverse((m) => m.isMesh && (m.castShadow = false));
     scene.add(lighthouse);
   }
@@ -1010,11 +564,14 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
   const gulls = [];
   {
     const wingGeo = new THREE.BufferGeometry();
-    wingGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0.06, 0, 0, -0.06, 0.34, 0, -0.04, 0, 0, 0.06, 0.34, 0, -0.04, 0.38, 0, -0.1], 3));
+    wingGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0.05, 0, 0, -0.05, 0.17, 0.03, -0.01, 0, 0, 0.05, 0.17, 0.03, -0.01, 0.17, 0.03, 0.075, 0.17, 0.03, 0.075, 0.17, 0.03, -0.01, 0.34, 0.005, -0.035, 0.17, 0.03, 0.075, 0.34, 0.005, -0.035, 0.34, 0.005, 0.005], 3)); // bent at the wrist
     wingGeo.computeVertexNormals();
-    const wingMat = std('#f4f6f8', { side: THREE.DoubleSide, roughness: 0.9, metalness: 0 });
+    const tipGeo = new THREE.BufferGeometry();
+    tipGeo.setAttribute('position', new THREE.Float32BufferAttribute([0.34, 0.005, 0.005, 0.34, 0.005, -0.035, 0.45, -0.015, -0.085], 3));
+    tipGeo.computeVertexNormals();
+    const wingMat = std('#c3c8cb', { side: THREE.DoubleSide, roughness: 0.9, metalness: 0 });
     const tipMat = std('#30363c', { side: THREE.DoubleSide, roughness: 0.9, metalness: 0 });
-    const bodyGeo = new THREE.CapsuleGeometry(0.035, 0.16, 3, 6).rotateX(Math.PI / 2);
+    const bodyGeo = new THREE.LatheGeometry([[0, -0.13], [0.022, -0.1], [0.036, 0], [0.026, 0.07], [0.022, 0.1], [0.009, 0.125], [0, 0.15]].map(([x, y]) => new THREE.Vector2(x, y)), 8).rotateX(Math.PI / 2);
     const r = seeded(12);
     for (let k = 0; k < 5; k++) {
       const gull = new THREE.Group();
@@ -1022,8 +579,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       const wings = [1, -1].map((s) => {
         const pivot = new THREE.Group();
         const w = new THREE.Mesh(wingGeo, wingMat);
-        const tip = new THREE.Mesh(new THREE.PlaneGeometry(0.08, 0.06).rotateX(-Math.PI / 2), tipMat);
-        tip.position.set(0.36, 0.001, -0.07);
+        const tip = new THREE.Mesh(tipGeo, tipMat);
         pivot.add(w, tip);
         pivot.scale.x = s;
         pivot.userData.s = s;
@@ -1031,7 +587,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
         return pivot;
       });
       gull.add(body);
-      gull.scale.setScalar(0.85);
+      gull.scale.setScalar(0.5);
       gull.userData = { wings, r: 7 + r() * 9, h: 3.2 + r() * 2, speed: (0.12 + r() * 0.08) * (r() < 0.5 ? 1 : -1), a: r() * 6.28, cx: (r() - 0.5) * 8, cz: (r() - 0.5) * 12, flap: r() * 6 };
       gulls.push(gull);
       scene.add(gull);
@@ -1056,11 +612,11 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
   const cellPos = (b, i, y = 0) => new THREE.Vector3((i % N) - (N - 1) / 2, y, boardZ[b] + Math.floor(i / N) - (N - 1) / 2);
 
   // ---------- grids ----------
-  const buoyGeo = new THREE.SphereGeometry(0.09, 12, 8);
-  const buoyMats = [std('#e34b3a', { roughness: 0.7, metalness: 0 }), std('#e9e9e2', { roughness: 0.75, metalness: 0 })];
-  const lampGeo = new THREE.SphereGeometry(0.022, 8, 6);
-  const lampMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(8, 4, 0.8), toneMapped: false });
-  share(buoyGeo, ...buoyMats, lampGeo, lampMat);
+  const buoyGeos = [canBuoy('#a8271b'), canBuoy('#b9bab2')];
+  const buoyMat = std('#ffffff', { vertexColors: true, roughness: 0.6, metalness: 0.05 });
+  const lampGeo = new THREE.SphereGeometry(0.016, 8, 6);
+  const lampMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(7, 3.4, 0.6), toneMapped: false });
+  share(...buoyGeos, buoyMat, lampGeo, lampMat);
   function buildBoards(size) {
     // the old boards' water patches, grid lines, labels, markers and ships go with them
     for (const B of boards) disposeTree(B.group);
@@ -1071,7 +627,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     boards = [0, 1].map((b) => {
       const g = new THREE.Group();
       const z = boardZ[b];
-      // the chart painted on the water: tinted squares, soft grid lines and a glowing frame
+      // the chart painted on the water: tinted squares, soft grid lines and a faint glow round the edge
       // (one texture, a little larger than the grid so the frame's glow has room)
       const pad = 0.35;
       const patch = new THREE.Mesh(
@@ -1080,10 +636,10 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       );
       patch.position.set(0, 0.02, z);
       patch.renderOrder = 1;
-      // a thin bright frame that glows a little under bloom
+      // the float line strung between the buoys, in the side's colour
       const frame = new THREE.Mesh(
-        frameGeometry(N + 0.08, 0.06),
-        new THREE.MeshBasicMaterial({ color: new THREE.Color(b === 0 ? '#7fd4ff' : '#ff9a7a').multiplyScalar(1.6), transparent: true, opacity: 0.85, depthWrite: false, toneMapped: false }),
+        frameGeometry(N + 0.05, 0.035),
+        new THREE.MeshBasicMaterial({ color: b === 0 ? '#9fd6ee' : '#f0937a', transparent: true, opacity: 0.8, depthWrite: false }),
       );
       frame.position.set(0, 0.03, z);
       frame.renderOrder = 1;
@@ -1093,14 +649,15 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
         const side = Math.floor(k / N) % 4;
         const t = (k % N) - N / 2;
         const [x, zz] = [[t, -N / 2], [N / 2, t], [-t, N / 2], [-N / 2, -t]][side];
-        const m = new THREE.Mesh(buoyGeo, buoyMats[k % 2]);
+        const m = new THREE.Mesh(buoyGeos[k % 2], buoyMat);
+        if (k % N === 0) m.scale.setScalar(1.7); // the corners stand taller
         m.position.set(x, 0.03, zz + z);
         m.castShadow = true;
         m.userData.phase = k * 0.7;
         if (k % 2 === 0) {
           // a little lamp on every other buoy, blinking out of step
           const lamp = new THREE.Mesh(lampGeo, lampMat);
-          lamp.position.y = 0.1;
+          lamp.position.y = 0.165;
           m.add(lamp);
           m.userData.lamp = lamp;
         }
@@ -1151,15 +708,14 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
   }
 
   // ---------- markers ----------
-  const missMat = std('#ecede6', { roughness: 0.75, metalness: 0 });
-  const hitMat = std('#d8321f', { roughness: 0.35, emissive: '#ff2a10', emissiveIntensity: 7 });
-  const pegGeo = new THREE.CylinderGeometry(0.07, 0.09, 0.22, 14).translate(0, 0.08, 0);
-  const capGeo = new THREE.SphereGeometry(0.08, 14, 10).translate(0, 0.2, 0);
-  const scorchGeo = new THREE.CircleGeometry(0.42, 24).rotateX(-Math.PI / 2);
-  const scorchMat = new THREE.MeshBasicMaterial({ color: '#1a0f0a', transparent: true, opacity: 0.45, depthWrite: false });
-  const ringGeo = new THREE.RingGeometry(0.2, 0.26, 32).rotateX(-Math.PI / 2);
-  const missRingMat = new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.35, depthWrite: false });
-  share(missMat, hitMat, pegGeo, capGeo, scorchGeo, scorchMat, ringGeo, missRingMat);
+  const markMat = std('#ffffff', { vertexColors: true, roughness: 0.5, metalness: 0 });
+  const hitMat = std('#ffffff', { vertexColors: true, roughness: 0.45, metalness: 0, emissive: '#ff1a08', emissiveIntensity: 0.55 });
+  const missGeo = sparBuoy('#d5d6cf'), hitGeo = sparBuoy('#c21f12');
+  const flatGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+  const missRingMat = new THREE.MeshBasicMaterial({ map: surgeTex, transparent: true, opacity: 0.5, depthWrite: false });
+  const scorchMat = new THREE.MeshBasicMaterial({ map: burnTexture(), transparent: true, opacity: 0.95, depthWrite: false });
+  const plankGeo = new THREE.BoxGeometry(0.17, 0.016, 0.04);
+  share(markMat, hitMat, missGeo, hitGeo, surgeTex, flatGeo, missRingMat, scorchMat, plankGeo);
 
   function addMarker(b, shot, onShip) {
     const B = boards[b];
@@ -1168,37 +724,47 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     const p = cellPos(b, shot.i);
     g.position.copy(p);
     if (shot.hit) {
+      const x = onShip ? burnShip(b, shot.i, p) : null;
       if (!onShip) {
-        const sc = new THREE.Mesh(scorchGeo, scorchMat);
+        // burning oil and wreckage round a red marker
+        const sc = new THREE.Mesh(flatGeo, scorchMat);
         sc.position.y = 0.025;
+        sc.rotation.y = shot.i;
+        sc.scale.set(1.05, 1, 0.95);
         sc.renderOrder = 2; // over the chart
-        g.add(sc);
-        const peg = new THREE.Mesh(pegGeo, hitMat);
-        const cap = new THREE.Mesh(capGeo, hitMat);
-        peg.castShadow = cap.castShadow = true;
-        g.add(peg, cap);
+        const buoy = new THREE.Mesh(hitGeo, hitMat);
+        buoy.castShadow = true;
+        g.add(sc, buoy);
+        for (let k = 0; k < 4; k++) {
+          const a = shot.i * 2.1 + k * 1.7;
+          const bit = new THREE.Mesh(plankGeo, MAT.wreck);
+          bit.position.set(Math.cos(a) * 0.27, 0.012, Math.sin(a) * 0.25);
+          bit.rotation.set(0.1, a * 1.9, 0.12);
+          bit.scale.setScalar(0.6 + (k % 3) * 0.25);
+          bit.castShadow = true;
+          g.add(bit);
+        }
       }
-      if (onShip) burnShip(b, shot.i, p);
-      fires.push({ pos: p.clone().add(new THREE.Vector3(0, onShip ? 0.22 : 0.3, 0)), acc: Math.random(), board: b, i: shot.i });
+      fires.push({ pos: p.clone().add(onShip ? new THREE.Vector3(0, x ?? 0.2, 0) : new THREE.Vector3(0.12, 0.02, 0.1)), acc: Math.random(), smoke: Math.random(), size: onShip ? 1 : 0.8, board: b, i: shot.i });
     } else {
-      const peg = new THREE.Mesh(pegGeo, missMat);
-      const cap = new THREE.Mesh(capGeo, missMat);
-      peg.scale.setScalar(0.75);
-      cap.scale.setScalar(0.75);
-      peg.castShadow = cap.castShadow = true;
-      const ring = new THREE.Mesh(ringGeo, missRingMat);
+      const buoy = new THREE.Mesh(missGeo, markMat);
+      buoy.castShadow = true;
+      const ring = new THREE.Mesh(flatGeo, missRingMat);
       ring.position.y = 0.025;
+      ring.scale.set(0.7, 1, 0.7);
+      ring.rotation.y = shot.i;
       ring.renderOrder = 2;
-      g.add(peg, cap, ring);
+      g.add(buoy, ring);
       g.userData.bob = Math.random() * 6;
     }
     B.markers.add(g);
     B.shots.set(shot.i, g);
   }
 
-  // a scorch mark on the deck of the ship at square i (it rolls and sinks with the ship)
+  // A scorch mark on the deck of the ship at square i (it rolls and sinks with the ship). Returns
+  // how high the fire there burns.
   const burnGeo = new THREE.PlaneGeometry(0.62, 1).rotateX(-Math.PI / 2);
-  const burnMat = new THREE.MeshStandardMaterial({ map: burnTexture(), transparent: true, depthWrite: false, roughness: 1, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  const burnMat = new THREE.MeshStandardMaterial({ map: burnTexture(), transparent: true, depthWrite: false, roughness: 1, metalness: 0, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 });
   const oilGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
   const oilTex = oilTexture();
   share(burnGeo, burnMat, oilGeo, oilTex);
@@ -1210,18 +776,20 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       obj.updateWorldMatrix(true, false);
       const local = obj.worldToLocal(p.clone());
       const d = new THREE.Mesh(burnGeo, burnMat);
-      d.position.set(local.x, u.id === 'submarine' ? 0.135 : 0.14, 0);
+      const y0 = u.deckAt(local.x - 0.25), y1 = u.deckAt(local.x + 0.25);
+      d.position.set(local.x, Math.max(u.deckAt(local.x), (y0 + y1) / 2) + 0.006, 0);
+      d.rotation.z = Math.atan2(y1 - y0, 0.5);
       d.scale.set(0.9 + Math.random() * 0.3, 1, u.beam * 0.92);
-      d.rotation.y = (Math.random() - 0.5) * 0.4;
-      d.renderOrder = 1;
+            d.renderOrder = 1;
       obj.add(d);
-      return;
+      return u.topAt(local.x);
     }
+    return null;
   }
   // a slick of oil and wreckage spreading where a ship went down
   function addSlick(b, obj, animate) {
     if (obj.userData.slick) return;
-    const m = new THREE.Mesh(oilGeo, new THREE.MeshBasicMaterial({ map: oilTex, transparent: true, opacity: 0.85, depthWrite: false }));
+    const m = new THREE.Mesh(oilGeo, new THREE.MeshBasicMaterial({ map: oilTex, transparent: true, opacity: 0.8, depthWrite: false }));
     m.position.copy(obj.userData.base).setY(0.025);
     m.rotation.y = obj.userData.dir === 'v' ? Math.PI / 2 : 0;
     m.renderOrder = 1;
@@ -1235,10 +803,11 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
 
   // ---------- ships ----------
   function placeShip(b, ship, color) {
-    const obj = buildShip(ship.id, color);
+    const obj = buildShip(ship.id, color, lapFoam);
     const cells = ship.cells || shipCells(N, ship.x, ship.y, ship.dir, SHIPS[ship.id].len);
     const c = cells.reduce((v, i) => v.add(cellPos(b, i)), new THREE.Vector3()).multiplyScalar(1 / cells.length);
     obj.position.copy(c);
+    obj.rotation.order = 'YXZ'; // turn first, then x rolls and z pitches whichever way it lies
     obj.rotation.y = ship.dir === 'v' ? -Math.PI / 2 : 0;
     obj.userData.base = c.clone();
     obj.userData.phase = Math.random() * 6;
@@ -1278,11 +847,17 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       }
     }
   }
+  // A sunk ship heels over and settles by the stern with its decks awash. Funnels, guns and masts
+  // stay in sight, so the chart still shows which squares it covered.
   function setSunk(obj, k) {
-    obj.userData.sinkK = k;
-    obj.position.y = obj.userData.base.y - 0.75 * k;
-    obj.rotation.x = 0.5 * k * (obj.userData.dir === 'v' ? 0 : 1);
-    obj.rotation.z = 0.5 * k * (obj.userData.dir === 'v' ? 1 : 0) - 0.18 * k;
+    const u = obj.userData;
+    obj.position.y = u.base.y - ({ submarine: 0.08, patrol: 0.11 }[u.id] ?? 0.16) * k;
+    obj.rotation.x = (u.dir === 'v' ? -0.44 : 0.44) * k;
+    obj.rotation.z = 0.018 * k;
+    if (k > 0.25 && !u.dark) {
+      u.dark = true; // lights out, and no more foam along the side
+      for (const o of obj.children) if (o.userData.lamp || o.userData.foam) o.visible = false;
+    }
   }
   function sinkShip(b, obj, delay = 600) {
     addSlick(b, obj, true);
@@ -1297,8 +872,8 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
             vel: [0, 0.5 + Math.random() * 0.6, 0],
             life: 2 + Math.random(),
             size: [0.4, 1.4],
-            color: 0xdfe6ea,
-            opacity: 0.7,
+            color: 0xc3ccd0,
+            opacity: 0.6,
           });
       },
     });
@@ -1330,7 +905,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     const obj = buildShip(g.id, '#ffffff');
     obj.traverse((m) => {
       if (!m.isMesh) return;
-      if (!SHARED.has(m.material)) m.material.dispose(); // its own flag material, never drawn
+      if (m.userData.decal) return void (m.visible = false);
       m.material = g.ok ? (g.preview ? ghostShip : ghostOk) : ghostBad;
       m.castShadow = false;
     });
@@ -1366,7 +941,8 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     const peak = 3 + src.distanceTo(target) * 0.18;
     // muzzle flash where it was fired from
     particles.spawn('flash', src, { life: 0.35, size: [0.6, 2.2], color: 0xffd28a });
-    for (let k = 0; k < 6; k++) particles.spawn('smoke', src.clone(), { vel: [(Math.random() - 0.5) * 0.6, 0.4, (Math.random() - 0.5) * 0.6], life: 1.6, size: [0.4, 1.4], color: 0xcfd4d8, opacity: 0.6 });
+    particles.spawn('ball', src, { life: 0.4, size: [0.3, 1.1], flame: true, turn: 3 });
+    for (let k = 0; k < 8; k++) particles.spawn('smoke', src, { vel: [(Math.random() - 0.5) * 2, 0.5 + Math.random() * 0.4, (Math.random() - 0.5) * 2], drag: 2, life: 2 + Math.random(), size: [0.35, 1.6], color: 0x8c7f70, to: 0xb4b8ba, opacity: 0.6 });
     const dur = 950;
     anims.push({
       t0: performance.now(),
@@ -1375,7 +951,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
         const p = new THREE.Vector3().lerpVectors(src, target, k);
         p.y += Math.sin(Math.PI * k) * peak;
         shell.position.copy(p);
-        if (Math.random() < 0.9) particles.spawn('smoke', p.clone(), { life: 0.5, size: [0.12, 0.35], color: 0xe8ecef, opacity: 0.5 });
+        if (Math.random() < 0.9) particles.spawn('smoke', p, { life: 0.6, size: [0.08, 0.3], color: 0xc2c8cc, opacity: 0.35 });
       },
       done() {
         world.remove(shell);
@@ -1385,64 +961,80 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       },
     });
   }
+  // a near miss: a tall plume of white water shoots up, topples and falls back as spray, and
+  // leaves a spreading ring of foam
   function splash(p) {
-    for (let k = 0; k < 40; k++) {
-      const a = Math.random() * 6.28, r = Math.random() * 0.25;
-      particles.spawn('spray', p.clone().add(new THREE.Vector3(Math.cos(a) * r, 0.05, Math.sin(a) * r)), {
-        vel: [Math.cos(a) * 0.6, 3 + Math.random() * 2.5, Math.sin(a) * 0.6],
+    for (let k = 0; k < 4; k++)
+      particles.spawn('plume', new THREE.Vector3(p.x + (Math.random() - 0.5) * 0.16, 0, p.z + (Math.random() - 0.5) * 0.16), {
+        life: 1.05 + k * 0.16,
+        size: [0.34 + k * 0.05, 0.8 + k * 0.1],
+        stretch: 2.9 - k * 0.45,
+        drag: 0.001,
+        opacity: 0.9,
+        turn: 0.1,
+        fadeIn: 0.06,
+      });
+    for (let k = 0; k < 26; k++) {
+      const a = Math.random() * 6.28, out = 0.25 + Math.random() * 0.9;
+      particles.spawn('spray', new THREE.Vector3(p.x + Math.cos(a) * 0.12, 0.1, p.z + Math.sin(a) * 0.12), {
+        vel: [Math.cos(a) * out, 2.2 + Math.random() * 3.2, Math.sin(a) * out],
         gravity: 7,
-        life: 0.9 + Math.random() * 0.5,
-        size: [0.25, 0.5],
-        opacity: 0.85,
+        life: 0.8 + Math.random() * 0.6,
+        size: [0.16, 0.55],
+        opacity: 0.8,
+        turn: 3,
       });
     }
+    for (let k = 0; k < 8; k++) particles.spawn('smoke', new THREE.Vector3(p.x + (Math.random() - 0.5) * 0.35, 0.08, p.z + (Math.random() - 0.5) * 0.35), { vel: [(Math.random() - 0.5) * 0.9, 0.35, (Math.random() - 0.5) * 0.9], drag: 2, life: 0.8 + Math.random() * 0.4, size: [0.25, 0.6], color: 0xe6eef1, opacity: 0.75, fadeIn: 0.05 });
+    // mist drifting off
+    for (let k = 0; k < 7; k++)
+      particles.spawn('smoke', new THREE.Vector3(p.x + (Math.random() - 0.5) * 0.3, 0.2 + Math.random() * 0.8, p.z), { vel: [0.25 + Math.random() * 0.2, 0.15, (Math.random() - 0.5) * 0.3], life: 1.6 + Math.random(), size: [0.4, 1.3], color: 0xdfe8ec, opacity: 0.32, fadeIn: 0.3 });
     // its own material (each ring fades on its own), freed when it has spread out
-    const ring = new THREE.Mesh(splashGeo, new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.8, depthWrite: false }));
-    ring.position.copy(p).setY(0.02);
+    const ring = new THREE.Mesh(flatGeo, new THREE.MeshBasicMaterial({ map: surgeTex, transparent: true, opacity: 0.95, depthWrite: false }));
+    ring.position.copy(p).setY(0.03);
+    ring.rotation.y = Math.random() * 6;
+    ring.renderOrder = 2;
     world.add(ring);
     anims.push({
       t0: performance.now(),
-      dur: 1400,
+      dur: 3200,
       step(k) {
-        ring.scale.setScalar(1 + k * 4);
-        ring.material.opacity = 0.8 * (1 - k);
+        const s = 0.5 + ease.out(k) * 2;
+        ring.scale.set(s, 1, s);
+        ring.material.opacity = 0.95 * (1 - k) ** 1.3;
       },
       done() {
         world.remove(ring);
-        ring.material.dispose();
+        ring.material.dispose(); // the foam texture is shared
       },
     });
     shake = Math.max(shake, 0.05);
   }
   function explode(p, big) {
     flashLight.position.copy(p).add(new THREE.Vector3(0, 0.6, 0));
-    flashLight.intensity = big ? 60 : 30;
-    particles.spawn('flash', p.clone().add(new THREE.Vector3(0, 0.2, 0)), { life: 0.45, size: [0.5, big ? 4 : 2.6], color: 0xffe0a0 });
-    for (let k = 0; k < (big ? 60 : 32); k++) {
-      const a = Math.random() * 6.28;
-      const sp = 1 + Math.random() * 2.5;
-      particles.spawn('fire', p.clone().add(new THREE.Vector3(0, 0.2, 0)), { vel: [Math.cos(a) * sp, 1 + Math.random() * 2.5, Math.sin(a) * sp], gravity: 3, life: 0.6 + Math.random() * 0.5, size: [0.4, 0.1], color: 0xffa040 });
+    flashLight.intensity = big ? 70 : 38;
+    const at = (spread, up) => new THREE.Vector3(p.x + (Math.random() - 0.5) * spread, p.y + up, p.z + (Math.random() - 0.5) * spread);
+    particles.spawn('flash', at(0, 0.2), { life: 0.2, size: [0.5, big ? 2.6 : 1.7], color: 0xffb060, opacity: 0.7, fadeIn: 0.02 });
+    // a fireball boiling up and out
+    for (let k = 0; k < (big ? 26 : 15); k++) {
+      const a = Math.random() * 6.28, out = Math.random() * (big ? 1.9 : 1.3);
+      particles.spawn('ball', at(0.2, 0.12), { vel: [Math.cos(a) * out, 0.6 + Math.random() * (big ? 2.4 : 1.7), Math.sin(a) * out], drag: 2.4, life: 0.45 + Math.random() * 0.55, size: [0.2, (big ? 1.05 : 0.75) * (0.7 + Math.random() * 0.6)], flame: true, opacity: 0.75, spin: Math.random() - 0.5, turn: 3, fadeIn: 0.04 });
     }
-    for (let k = 0; k < (big ? 26 : 14); k++)
-      particles.spawn('smoke', p.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.4, 0.3, (Math.random() - 0.5) * 0.4)), {
-        vel: [(Math.random() - 0.5) * 0.8, 0.8 + Math.random() * 0.8, (Math.random() - 0.5) * 0.8],
-        life: 1.8 + Math.random(),
-        size: [0.5, 2],
-        color: 0x3a3a3a,
-        opacity: 0.8,
-      });
-    for (let k = 0; k < 16; k++) {
-      const a = Math.random() * 6.28;
-      particles.spawn('spray', p.clone(), { vel: [Math.cos(a) * 0.8, 2 + Math.random() * 2, Math.sin(a) * 0.8], gravity: 7, life: 0.9, size: [0.2, 0.4], opacity: 0.7 });
+    // that turns to thick black smoke and thins as it climbs downwind
+    for (let k = 0; k < (big ? 24 : 13); k++) {
+      const a = Math.random() * 6.28, out = Math.random() * 0.9;
+      particles.spawn('smoke', at(0.35, 0.3), { vel: [Math.cos(a) * out + 0.25, 0.9 + Math.random() * 1.2, Math.sin(a) * out], drag: 0.7, life: 2.4 + Math.random() * 1.8, size: [0.35, (big ? 2 : 1.5) * (0.7 + Math.random() * 0.5)], color: 0x2b2622, to: 0x77787a, opacity: 0.62, spin: (Math.random() - 0.5) * 0.4, fadeIn: 0.16 });
     }
+    // water thrown up alongside
+    for (let k = 0; k < 3; k++) particles.spawn('plume', at(0.7, -p.y), { life: 0.8 + Math.random() * 0.3, size: [0.2, 0.5], stretch: 2, opacity: 0.6, turn: 0.35, fadeIn: 0.06 });
     // glowing embers that arc out and fall
-    for (let k = 0; k < (big ? 40 : 22); k++) {
+    for (let k = 0; k < (big ? 46 : 26); k++) {
       const a = Math.random() * 6.28;
-      const sp = 1.5 + Math.random() * 3;
-      particles.spawn('fire', p.clone().add(new THREE.Vector3(0, 0.25, 0)), { vel: [Math.cos(a) * sp, 2.5 + Math.random() * 3, Math.sin(a) * sp], gravity: 9, life: 0.9 + Math.random() * 0.8, size: [0.09, 0.04], color: 0xffc070 });
+      const sp = 0.8 + Math.random() * 2.8;
+      particles.spawn('flash', at(0.1, 0.2), { vel: [Math.cos(a) * sp, 2 + Math.random() * 3.4, Math.sin(a) * sp], gravity: 8, life: 0.7 + Math.random() * 0.9, size: [0.07, 0.03], color: 0xffa650, fadeIn: 0.02 });
     }
     // a shockwave racing out across the water
-    const ring = new THREE.Mesh(shockGeo, new THREE.MeshBasicMaterial({ map: shockTex, color: new THREE.Color(2.4, 1.6, 0.9), transparent: true, opacity: 0.9, depthWrite: false, toneMapped: false, blending: THREE.AdditiveBlending }));
+    const ring = new THREE.Mesh(shockGeo, new THREE.MeshBasicMaterial({ map: shockTex, color: new THREE.Color(1, 0.8, 0.6), transparent: true, opacity: 0.4, depthWrite: false, toneMapped: false, blending: THREE.AdditiveBlending }));
     ring.position.copy(p).setY(0.03);
     world.add(ring);
     anims.push({
@@ -1450,7 +1042,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       dur: 650,
       step(k) {
         ring.scale.setScalar(0.3 + ease.out(k) * (big ? 3.4 : 2.2));
-        ring.material.opacity = 0.9 * (1 - k) ** 2;
+        ring.material.opacity = 0.4 * (1 - k) ** 2;
       },
       done() {
         world.remove(ring);
@@ -1459,7 +1051,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     });
     // debris: chunks of plating spinning off and splashing down
     for (let k = 0; k < (big ? 14 : 8); k++) {
-      const chunk = new THREE.Mesh(debrisGeo, k % 3 ? MAT.hullDark : MAT.dark);
+      const chunk = new THREE.Mesh(debrisGeo, k % 3 ? MAT.wreck : MAT.dark);
       chunk.scale.setScalar(0.5 + Math.random());
       chunk.position.copy(p).add(new THREE.Vector3(0, 0.25, 0));
       chunk.castShadow = true;
@@ -1480,7 +1072,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
           chunk.rotation.y += spin.y * dt;
           chunk.rotation.z += spin.z * dt;
           if (chunk.position.y < 0) {
-            if (chunk.visible) particles.spawn('spray', chunk.position.clone().setY(0.05), { vel: [0, 1.2, 0], gravity: 6, life: 0.5, size: [0.15, 0.3], opacity: 0.7 });
+            if (chunk.visible) particles.spawn('spray', chunk.position.clone().setY(0.02), { vel: [0, 1.1, 0], gravity: 5, life: 0.5, size: [0.12, 0.34], opacity: 0.8 });
             chunk.visible = false;
           }
         },
@@ -1492,8 +1084,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
   const shockGeo = new THREE.PlaneGeometry(1.4, 1.4).rotateX(-Math.PI / 2);
   const shockTex = ringTexture();
   const debrisGeo = new THREE.BoxGeometry(0.06, 0.02, 0.05);
-  const splashGeo = new THREE.RingGeometry(0.2, 0.3, 40).rotateX(-Math.PI / 2);
-  share(shellGeo, shellMat, shockGeo, shockTex, debrisGeo, splashGeo);
+  share(shellGeo, shellMat, shockGeo, shockTex, debrisGeo);
 
   // ---------- picking ----------
   const ray = new THREE.Raycaster();
@@ -1605,9 +1196,8 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     const t = timer.getElapsed();
     const dt = Math.min(0.05, timer.getDelta());
     const now = performance.now();
-    if (high) water.time.value += dt * 0.55;
-    else lowNormals.offset.set(t * 0.01, t * 0.006);
-    MAT.foam.opacity = 0.45 + Math.sin(t * 1.7) * 0.15;
+    if (high) water.time.value += dt;
+    else lowWaves.offset.set(-t * 0.006, -t * 0.002);
     for (const B of boards) {
       for (const m of B.buoys) {
         m.position.y = 0.03 + Math.sin(t * 1.6 + m.userData.phase) * 0.025;
@@ -1621,18 +1211,17 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
           s.userData.smoke -= 1;
           for (const f of s.userData.funnels) {
             s.localToWorld(smokeAt.copy(f));
-            particles.spawn('smoke', smokeAt, { vel: [0.25, 0.35 + Math.random() * 0.2, -0.08], life: 2.6, size: [0.12, 0.7], color: 0x9a9fa4, opacity: 0.4 });
+            particles.spawn('smoke', smokeAt, { vel: [0.28, 0.24 + Math.random() * 0.14, -0.08], life: 3, size: [0.09, 0.62], color: 0x4a4a49, to: 0x9aa0a4, opacity: 0.32 });
           }
         }
       }
-      for (const g of B.markers.children) if (g.userData.bob != null) g.position.y = Math.sin(t * 1.8 + g.userData.bob) * 0.02;
+      for (const g of B.markers.children) if (g.userData.bob != null) g.children[0].position.y = Math.sin(t * 1.8 + g.userData.bob) * 0.02; // the buoy bobs, its foam stays on the surface
       for (const s of B.ships.children)
         if (!s.userData.sinking) {
           for (const r of s.userData.radars || []) r.rotation.y += dt * 1.8;
           s.position.y = s.userData.base.y + Math.sin(t * 1.1 + s.userData.phase) * 0.02;
-          const roll = Math.sin(t * 0.9 + s.userData.phase) * 0.025;
-          if (s.userData.dir === 'v') s.rotation.z = roll;
-          else s.rotation.x = roll;
+          s.rotation.x = Math.sin(t * 0.9 + s.userData.phase) * 0.025;
+          s.rotation.z = Math.sin(t * 0.7 + s.userData.phase * 2) * 0.006;
         }
     }
     // gulls: glide most of the time, flap now and then
@@ -1641,6 +1230,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       u.a += u.speed * dt;
       const x = u.cx + Math.cos(u.a) * u.r, z = u.cz + Math.sin(u.a) * u.r;
       gl.position.set(x, u.h + Math.sin(t * 0.7 + u.flap) * 0.4, z);
+      gl.visible = gl.position.distanceTo(camera.position) > 7; // never right in front of the camera
       // face along the circle, banked into the turn
       gl.rotation.set(0, -u.a - (u.speed > 0 ? 0 : Math.PI), u.speed > 0 ? -0.35 : 0.35, 'YXZ');
       const flapping = Math.sin(t * 0.5 + u.flap) > 0.2;
@@ -1651,13 +1241,18 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     lighthouse.userData.lamp.visible = (t % 4) < 0.6;
     // burning hits
     for (const f of fires) {
-      f.acc += dt * 14;
+      f.acc += dt * 15;
       while (f.acc > 1) {
         f.acc -= 1;
-        particles.spawn('fire', f.pos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.15, 0, (Math.random() - 0.5) * 0.15)), { vel: [0, 0.6 + Math.random() * 0.5, 0], life: 0.45 + Math.random() * 0.3, size: [0.32, 0.08], color: 0xff8a30 });
-        if (Math.random() < 0.35)
-          particles.spawn('smoke', f.pos.clone().add(new THREE.Vector3(0, 0.25, 0)), { vel: [0.15, 0.7 + Math.random() * 0.4, -0.05], life: 2.2, size: [0.25, 1.1], color: 0x2c2c2c, opacity: 0.55 });
+        const s = f.size * (0.6 + Math.random() * 0.8);
+        particles.spawn('fire', new THREE.Vector3(f.pos.x + (Math.random() - 0.5) * 0.34 * f.size, f.pos.y - 0.04, f.pos.z + (Math.random() - 0.5) * 0.16 * f.size), { vel: [0.06, 0.2 + Math.random() * 0.25, 0], life: 0.4 + Math.random() * 0.4, size: [0.26 * s, 0.2 * s], stretch: 1.35, flame: true, opacity: 0.6, turn: 0.4 });
       }
+      f.smoke += dt * 2.6;
+      while (f.smoke > 1) {
+        f.smoke -= 1;
+        particles.spawn('smoke', new THREE.Vector3(f.pos.x + 0.04, f.pos.y + 0.22 * f.size, f.pos.z), { vel: [0.24 + Math.random() * 0.1, 0.62 + Math.random() * 0.25, -0.06], drag: 0.25, life: 2.8 + Math.random(), size: [0.16 * f.size, 1.05 * f.size], color: 0x26221f, to: 0x6c6d70, opacity: 0.5, spin: (Math.random() - 0.5) * 0.5 });
+      }
+      if (Math.random() < dt * 1.5) particles.spawn('flash', f.pos, { vel: [(Math.random() - 0.5) * 0.5, 0.9 + Math.random() * 0.8, (Math.random() - 0.5) * 0.4], life: 0.9, size: [0.03, 0.015], color: 0xff9a48 });
     }
     if (ghost.children.length) ghost.children[0].position.y = 0.1 + Math.sin(t * 4) * 0.03;
     if (ghostPulse) ghostOk.opacity = 0.4 + Math.sin(t * 5) * 0.18;
@@ -1732,6 +1327,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
     renderer.contextNode = high ? linearContext : directContext;
     renderer.toneMapping = high ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
     renderer.outputColorSpace = high ? THREE.SRGBColorSpace : THREE.LinearSRGBColorSpace;
+    particles.flame = high ? FLAME : FLAME_LOW;
     scene.fog = high ? fog : null; // on Low the fog is added in the materials' output instead
   }
   applyOutputStyle();
@@ -1751,6 +1347,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, high ? 2 : 1.5));
       renderer.setSize(container.clientWidth, container.clientHeight, false);
       sun.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024); // the shadow map resizes itself
+      shade.visible = high; // on Low the water itself takes the shadows
       makeWater();
       applyOutputStyle();
       makePipeline();
@@ -1814,7 +1411,7 @@ function buildScene(container, renderer, { onCell, onHover, quality = 'high' } =
       el.removeEventListener('pointermove', onMove);
       pipeline?.dispose();
       pipeNodes.forEach((n) => n.dispose());
-      if (water?.isWaterMesh) water.dispose();
+      if (water?.isSea) water.dispose();
       else water?.material.dispose();
       envTarget.dispose();
       pmrem.dispose();

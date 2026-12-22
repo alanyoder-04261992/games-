@@ -1,15 +1,16 @@
 // Rook — the 3D card table (three.js r187, WebGPURenderer; WebGL 2 is used automatically where a
-// device has no WebGPU). A green felt table with a varnished wood rail under a warm lamp: real
-// cards with thin rounded edges and the deck's own art (cards.js) painted onto them, opponents
-// holding their fans, the nest, tricks sliding to the winner's pile, and wooden bid, trump and
-// dealer tokens. Custom shading is TSL; the glow around highlighted cards comes from the
+// device has no WebGPU). A deep green cloth with a gold medallion, a walnut rail inlaid with brass
+// under a warm lamp: real cards with thin rounded edges and the deck's own art (cards.js) painted
+// onto them, opponents holding their fans, the nest, tricks sliding to the winner's pile, and
+// brass-rimmed bid, trump and dealer coins. Custom shading is TSL; the glow around highlighted
+// cards comes from the
 // emissive channel, blurred in a RenderPipeline.
 //
 // The scene is driven by ui.js with plain descriptions of the table ("these cards in my hand,
 // six cards in the west hand, this trick…"); sync() moves every card to where the description
 // says it belongs, so animations fall out of changes in the description.
 import * as THREE from '../../vendor/three/three.webgpu.min.js';
-import { Fn, uniform, uv, vec2, vec3, float, mix, smoothstep, sin, time, length, max, min, abs, positionWorld, texture, mx_noise_float, mx_fractal_noise_float, color, pass, mrt, output, emissive, exp, screenSize } from '../../vendor/three/three.tsl.min.js';
+import { Fn, uniform, uv, vec2, vec3, vec4, float, mix, smoothstep, sin, time, length, max, min, abs, positionWorld, texture, mx_noise_float, mx_fractal_noise_float, color, pass, mrt, output, emissive, exp, pow, screenSize } from '../../vendor/three/three.tsl.min.js';
 import { DEFS, cardFace, cardBack, emblem, PALETTE } from './cards.js';
 
 // card size in world units (the art is 250 × 350)
@@ -19,6 +20,8 @@ const CT = 0.014;
 const CR = 0.078;
 const STACK = 0.0158; // height step between cards lying in a pile
 const RAIL = 1.05; // width of the wood rail
+const HAND_GAIN = 1.45; // my hand sits outside the lamp's pool, so its faces are lifted to match
+const TABLE_GAIN = 0.92; // …and cards right under the lamp are held back, so pale inks stay readable
 const POSITIONS = ['bottom', 'left', 'top', 'right'];
 const DEG = Math.PI / 180;
 const easeOut = (k) => 1 - (1 - k) ** 3;
@@ -197,54 +200,76 @@ const sdRoundRect = (p, half, r) => {
   return length(max(q, 0)).add(min(max(q.x, q.y), 0)).sub(r);
 };
 
+// Deep green wool: a brushed nap with fine threads, darker toward the rail, with a gold double
+// line and medallion printed on it.
 function feltMaterial(dims, logoTex) {
-  const m = new THREE.MeshStandardNodeMaterial({ roughness: 0.93, metalness: 0 });
+  const m = new THREE.MeshStandardNodeMaterial({ roughness: 0.95, metalness: 0 });
   const p = positionWorld.xz;
-  const mottle = mx_fractal_noise_float(vec3(p.mul(0.9), 0.3), 3, 2.0, 0.5).mul(0.5).add(0.5);
-  const fibre = mx_noise_float(vec3(p.x.mul(70), p.y.mul(9), 1.7)).mul(0.5).add(0.5);
-  const speck = mx_noise_float(vec3(p.mul(140), 4.1)).mul(0.5).add(0.5);
-  const base = mix(color('#1b6a43'), color('#247a4d'), mottle);
+  const mottle = mx_fractal_noise_float(vec3(p.mul(0.55), 0.3), 2, 2.0, 0.5).mul(0.5).add(0.5);
+  const nap = mx_fractal_noise_float(vec3(p.x.mul(26), p.y.mul(20), 1.7), 2, 2.1, 0.55).mul(0.5).add(0.5);
+  const fibre = mx_noise_float(vec3(p.x.add(p.y).mul(64), p.x.sub(p.y).mul(12), 4.1)).mul(0.5).add(0.5);
+  const base = mix(color('#0d4a35'), color('#146047'), mottle);
   const d = sdRoundRect(p, vec2(dims.a, dims.b), dims.r); // ≤ 0 on the felt
-  const edge = smoothstep(-1.6, 0, d).mul(0.38); // darker where the felt meets the rail
-  const line = smoothstep(0.03, 0.0, abs(d.add(0.62)).sub(0.012)).mul(0.16); // a printed racetrack line
+  const edge = smoothstep(-1.1, 0.05, d);
+  const ln = (at, w) => smoothstep(0.012, 0.0, abs(d.add(at)).sub(w));
+  const lines = max(ln(0.56, 0.016), ln(0.68, 0.005).mul(0.8));
   const logo = texture(logoTex, vec2(p.x.div(dims.logo).add(0.5), p.y.div(dims.logo).negate().add(0.5))).a;
-  const c = base
-    .mul(fibre.mul(0.12).add(0.94))
-    .mul(speck.mul(0.08).add(0.96))
-    .mul(float(1).sub(edge))
-    .mul(float(1).sub(logo.mul(0.16)))
-    .add(line.mul(vec3(0.9, 0.85, 0.6)));
-  m.colorNode = c;
-  m.roughnessNode = float(0.9).add(fibre.mul(0.08));
+  const thread = nap.mul(0.35).add(0.75);
+  const cloth = base.mul(nap.mul(0.22).add(0.89)).mul(fibre.mul(0.14).add(0.93)).mul(float(1).sub(edge.mul(0.55)));
+  const gold = color('#c79a4b').mul(thread);
+  m.colorNode = mix(cloth, gold, max(lines.mul(0.8), logo.mul(0.42)));
   return m;
 }
 
-// Varnished wood. The grain follows the rail around the table (the distance from the felt's
-// edge), with a slow wobble and fine streaks, like bent and finished hardwood.
+// Oiled walnut with a thin brass inlay let into the top of the rail.
 function woodMaterial(dims, { dark = false } = {}) {
-  const m = new THREE.MeshPhysicalNodeMaterial({ roughness: 0.4, metalness: 0, clearcoat: dark ? 0.15 : 0.7, clearcoatRoughness: 0.28 });
+  const m = new THREE.MeshPhysicalNodeMaterial({ metalness: 0, clearcoat: dark ? 0.1 : 0.55, clearcoatRoughness: 0.22 });
   const w = positionWorld;
   const d = sdRoundRect(w.xz, vec2(dims.a, dims.b), dims.r);
-  const warp = mx_fractal_noise_float(w.mul(vec3(0.45, 2.0, 0.45)), 3, 2.0, 0.5);
-  const rings = sin(d.mul(26).add(w.y.mul(9)).add(warp.mul(3.2))).mul(0.5).add(0.5);
-  const streak = mx_noise_float(vec3(d.mul(90), w.y.mul(30), w.x.add(w.z).mul(1.4))).mul(0.5).add(0.5);
-  const a = color(dark ? '#1f120a' : '#3b1f0f');
-  const b = color(dark ? '#2e1b10' : '#6e4122');
-  const c = mix(a, b, rings.mul(0.55).add(streak.mul(0.45)));
-  m.colorNode = c.mul(warp.mul(0.14).add(0.95));
-  m.roughnessNode = float(0.34).add(streak.mul(0.18));
+  const warp = mx_fractal_noise_float(w.mul(vec3(0.5, 1.2, 0.5)), 2, 2.0, 0.5);
+  const fig = mx_fractal_noise_float(vec3(d.mul(11).add(warp.mul(0.9)), w.y.mul(9), w.x.sub(w.z).mul(0.22)), 2, 2.2, 0.55).mul(0.5).add(0.5);
+  const pores = mx_noise_float(vec3(d.mul(58).add(warp.mul(6)), w.y.mul(40), w.x.add(w.z).mul(1.6))).mul(0.5).add(0.5);
+  const a = color(dark ? '#120a06' : '#2f190e');
+  const b = color(dark ? '#25150c' : '#643a1f');
+  const wood = mix(a, b, smoothstep(0.22, 0.82, fig)).mul(smoothstep(0.1, 0.55, pores).mul(0.3).add(0.7));
+  if (dark) {
+    m.colorNode = wood;
+    m.roughnessNode = float(0.6);
+    return m;
+  }
+  const inlay = smoothstep(0.012, 0.0, abs(d.sub(0.74)).sub(0.026));
+  m.colorNode = mix(wood, color('#d6a452'), inlay);
+  m.metalnessNode = inlay;
+  m.roughnessNode = mix(float(0.36).add(pores.mul(0.14)), float(0.26), inlay);
   return m;
 }
 
+function brassMaterial() {
+  return new THREE.MeshStandardNodeMaterial({ color: '#d3a04c', metalness: 1, roughness: 0.27 });
+}
+
+// Wide dark boards in the shade around the table.
 function floorMaterial() {
-  const m = new THREE.MeshStandardNodeMaterial({ roughness: 0.7, metalness: 0 });
+  const m = new THREE.MeshStandardNodeMaterial({ roughness: 0.62, metalness: 0 });
   const p = positionWorld.xz;
-  const plank = p.x.mul(0.9).floor();
+  const plank = p.x.mul(0.62).floor();
   const shift = sin(plank.mul(12.9898)).mul(43758.5453).fract();
-  const along = p.y.mul(0.25).add(shift.mul(7));
-  const seam = smoothstep(0.0, 0.04, p.x.mul(0.9).fract()).mul(smoothstep(0.0, 0.03, along.fract()));
-  const grain = mx_noise_float(vec3(p.x.mul(6), p.y.mul(0.6), plank)).mul(0.5).add(0.5);
-  m.colorNode = mix(color('#1b110b'), color('#36231a'), grain.mul(0.6).add(shift.mul(0.4))).mul(seam.mul(0.5).add(0.5));
+  const along = p.y.mul(0.16).add(shift.mul(7));
+  const seam = smoothstep(0.0, 0.03, p.x.mul(0.62).fract()).mul(smoothstep(0.0, 0.012, along.fract()));
+  const grain = mx_fractal_noise_float(vec3(p.x.mul(5), p.y.mul(0.5), plank), 2, 2, 0.5).mul(0.5).add(0.5);
+  const oak = mix(color('#1a100a'), color('#3f2818'), grain.mul(0.65).add(shift.mul(0.35))).mul(seam.mul(0.65).add(0.35));
+  m.colorNode = oak;
+  return m;
+}
+
+// The soft dark edge where a card lies on the cloth (or on the card below it). The lamp's shadow
+// map can't show it, because a card is only a hair thick.
+function contactMaterial() {
+  const m = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide });
+  const p = uv().sub(0.5).mul(vec2(HALO_W, HALO_H));
+  const d = sdRoundRect(p, vec2(CW / 2, CH / 2), float(CR));
+  m.colorNode = vec3(0.01, 0.02, 0.015);
+  m.opacityNode = pow(smoothstep(0.24, -0.04, d), 2).mul(0.62);
   return m;
 }
 
@@ -260,12 +285,12 @@ function haloMaterial() {
   const glow = Fn(() => {
     const p = uv().sub(0.5).mul(vec2(HALO_W, HALO_H));
     const d = sdRoundRect(p, vec2(CW / 2, CH / 2), float(CR));
-    const ring = exp(max(d, 0).mul(-11)).mul(smoothstep(-0.03, 0.004, d));
+    const ring = smoothstep(0.045, 0.02, d).add(exp(max(d, 0).mul(-9)).mul(0.42)).mul(smoothstep(0.3, 0.16, d)).mul(smoothstep(-0.03, 0.004, d));
     const beat = mix(float(1), sin(time.mul(4.4)).mul(0.42).add(0.58), pulse);
     return ring.mul(strength).mul(beat);
   })();
   m.colorNode = tint.mul(glow);
-  m.emissiveNode = tint.mul(glow).mul(0.9);
+  m.emissiveNode = tint.mul(glow).mul(0.3);
   m.userData = { tint, strength, pulse };
   return m;
 }
@@ -292,19 +317,81 @@ function glowNode(tex, radius) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// the medallion printed on the cloth: a band of feathers with the game's name, round a star
+// ---------------------------------------------------------------------------------------------
+function drawMedallion(g, w, h) {
+  g.clearRect(0, 0, w, h);
+  g.save();
+  g.translate(w / 2, h / 2);
+  g.strokeStyle = g.fillStyle = '#000';
+  const ring = (r, lw) => (g.beginPath(), (g.lineWidth = lw), g.arc(0, 0, r, 0, Math.PI * 2), g.stroke());
+  ring(496, 6);
+  ring(480, 2.5);
+  ring(372, 2.5);
+  ring(360, 6);
+  // feathers round the band, broken by the name at the top and bottom
+  for (let i = 0; i < 72; i++) {
+    const a = (i / 72) * Math.PI * 2;
+    if (Math.abs(Math.cos(a)) > 0.86) continue;
+    g.save();
+    g.rotate(a);
+    g.beginPath();
+    g.moveTo(0, -468);
+    g.quadraticCurveTo(20, -430, 0, -384);
+    g.quadraticCurveTo(-20, -430, 0, -468);
+    g.globalAlpha = i % 2 ? 0.5 : 0.95;
+    g.fill();
+    g.restore();
+  }
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.font = '900 78px "Roboto Slab", Georgia, serif';
+  for (const flip of [0, 1]) {
+    [...'ROOK'].forEach((ch, i) => {
+      g.save();
+      g.rotate(flip * Math.PI + (i - 1.5) * 0.2);
+      g.fillText(ch, 0, -422);
+      g.restore();
+    });
+  }
+  // eight-point star in the middle
+  for (let i = 0; i < 8; i++) {
+    const long = i % 2 ? 220 : 318;
+    const a = (i / 8) * Math.PI * 2;
+    for (const side of [-1, 1]) {
+      g.save();
+      g.rotate(a);
+      g.globalAlpha = side > 0 ? 0.55 : 0.22;
+      g.beginPath();
+      g.moveTo(0, -long);
+      g.lineTo(side * 34, -82);
+      g.lineTo(0, 0);
+      g.fill();
+      g.restore();
+    }
+  }
+  g.restore();
+}
+
+// ---------------------------------------------------------------------------------------------
 // tokens
 // ---------------------------------------------------------------------------------------------
+const TOKEN = 256;
 function tokenTexture(draw) {
-  return canvasTexture(256, 256, draw);
+  // drawn in 256 units on a canvas twice that size, so the lettering is crisp
+  return canvasTexture(TOKEN * 2, TOKEN * 2, (g) => {
+    g.scale(2, 2);
+    draw?.(g, TOKEN, TOKEN);
+  });
 }
 function drawBid(g, w, h, amount, won) {
   g.clearRect(0, 0, w, h);
   const grad = g.createRadialGradient(w * 0.4, h * 0.35, 10, w / 2, h / 2, w / 2);
-  grad.addColorStop(0, won ? '#ffe9a8' : '#fbf6ea');
-  grad.addColorStop(1, won ? '#d29a2c' : '#d9cfb8');
+  grad.addColorStop(0, won ? '#1d4a6e' : '#fbf6ea');
+  grad.addColorStop(1, won ? '#0c2438' : '#d9cfb8');
   g.fillStyle = grad;
   g.fillRect(0, 0, w, h);
-  g.strokeStyle = won ? '#8a5a10' : '#8c7a5a';
+  g.strokeStyle = won ? '#d9ab58' : '#8c7a5a';
   g.lineWidth = 8;
   g.beginPath();
   g.arc(w / 2, h / 2, w / 2 - 22, 0, Math.PI * 2);
@@ -315,7 +402,7 @@ function drawBid(g, w, h, amount, won) {
   g.arc(w / 2, h / 2, w / 2 - 8, 0, Math.PI * 2);
   g.stroke();
   g.setLineDash([]);
-  g.fillStyle = won ? '#5a3600' : '#3a2c18';
+  g.fillStyle = won ? '#f3d591' : '#3a2c18';
   g.textAlign = 'center';
   g.textBaseline = 'alphabetic';
   g.font = '800 30px "Roboto Slab", Georgia, serif';
@@ -342,7 +429,7 @@ function drawDealer(g, w, h) {
 async function drawTrump(tex, colorName) {
   const c = tex.image;
   const g = c.getContext('2d');
-  const w = c.width;
+  const w = TOKEN;
   const ink = { red: '#c0392b', green: '#24834a', yellow: '#d99a06', black: '#2b2d33' }[colorName];
   const grad = g.createRadialGradient(w * 0.4, w * 0.35, 10, w / 2, w / 2, w / 2);
   grad.addColorStop(0, '#fffaf0');
@@ -356,7 +443,7 @@ async function drawTrump(tex, colorName) {
   g.strokeStyle = 'rgba(255,255,255,0.85)';
   g.lineWidth = 7;
   g.stroke();
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="256" height="256">${emblem(colorName, 20, 18.5, 22).replace(new RegExp(PALETTE[colorName].ink, 'g'), '#ffffff')}</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="512" height="512">${emblem(colorName, 20, 18.5, 22).replace(new RegExp(PALETTE[colorName].ink, 'g'), '#ffffff')}</svg>`;
   const img = new Image();
   img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
   await img.decode().catch(() => null);
@@ -394,6 +481,11 @@ class Card {
     this.mesh.userData.card = this;
     this.mesh.visible = false;
     this.halo = null;
+    this.contact = new THREE.Mesh(table.haloGeo, table.contactMat);
+    this.contact.renderOrder = 1;
+    this.contact.visible = false;
+    this.lying = false;
+    this.mesh.add(this.contact);
     this.tag = null;
     this.tw = null;
     this.dim = 1;
@@ -475,7 +567,7 @@ class Table3D {
     }
     const r = (this.renderer = new THREE.WebGPURenderer({ antialias: true, forceWebGL: !gpu, powerPreference: 'high-performance' }));
     r.setPixelRatio(Math.min(window.devicePixelRatio || 1, hi ? 2 : 1.5));
-    r.toneMapping = THREE.ACESFilmicToneMapping;
+    r.toneMapping = THREE.NeutralToneMapping;
     r.toneMappingExposure = 1.0;
     r.shadowMap.enabled = true;
     r.shadowMap.type = THREE.PCFShadowMap;
@@ -488,7 +580,7 @@ class Table3D {
     this.container.append(canvas);
 
     const scene = (this.scene = new THREE.Scene());
-    scene.background = new THREE.Color('#0a0705');
+    scene.background = new THREE.Color('#0c0806');
     scene.fog = new THREE.Fog('#0a0705', 26, 60);
     this.camera = new THREE.PerspectiveCamera(34, 1, 0.5, 120);
     scene.add(this.camera);
@@ -515,7 +607,10 @@ class Table3D {
     const out = scenePass.getTextureNode('output');
     const glowTex = scenePass.getTextureNode('emissive');
     this.glowRadius = uniform(hi ? 7 : 5);
-    pipeline.outputNode = out.add(glowNode(glowTex, this.glowRadius));
+    // a gentle vignette keeps the eye on the table
+    const q = uv().sub(vec2(0.5, 0.52)).mul(vec2(1, 0.94));
+    const vignette = float(1).sub(smoothstep(0.34, 0.78, length(q)).mul(0.62));
+    pipeline.outputNode = vec4(out.rgb.add(glowNode(glowTex, this.glowRadius).rgb).mul(vignette), 1);
 
     this.raycaster = new THREE.Raycaster();
     this.#bindPointer(canvas);
@@ -586,13 +681,15 @@ class Table3D {
       m.rotation.set(rx, ry, 0);
       env.add(m);
     };
-    panel(6, 6, '#ffd9a0', 0, 11.9, 0, 0, Math.PI / 2); // the lamp
-    panel(10, 4, '#6a5038', 0, 4, -14.9);
-    panel(8, 4, '#55402c', -14.9, 4, 0, Math.PI / 2);
-    panel(8, 4, '#3c4a63', 14.9, 4, 2, -Math.PI / 2); // a cool window on one side
+    const hot = (c, k) => new THREE.Color(c).multiplyScalar(k);
+    panel(9, 3.2, hot('#ffecd2', 7), 0, 11.9, 0, 0, Math.PI / 2); // the lamp over the table
+    panel(3, 5, hot('#ffb870', 3.2), -9, 4, -14.8); // two wall lights behind the far seat
+    panel(3, 5, hot('#ffb870', 3.2), 9, 4, -14.8);
+    panel(10, 5, hot('#8fb0e0', 1.8), -14.8, 5, 2, Math.PI / 2); // evening sky in a window
+    panel(9, 4, hot('#7a5636', 1.6), 14.8, 4, 0, -Math.PI / 2);
     const pm = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pm.fromScene(env, 0.05).texture;
-    this.scene.environmentIntensity = 0.55;
+    this.scene.environmentIntensity = 0.5;
     env.traverse((o) => {
       o.geometry?.dispose();
       o.material?.dispose();
@@ -603,9 +700,9 @@ class Table3D {
   #lights() {
     const s = this.scene;
     const hi = this.quality === 'high';
-    s.add(new THREE.HemisphereLight('#ffe7c4', '#1d130c', 0.55));
-    const lamp = (this.lamp = new THREE.SpotLight('#ffd9a6', 900, 50, 0.68, 0.72, 2));
-    lamp.position.set(0.6, 15, 1.2);
+    s.add(new THREE.HemisphereLight('#fff3e4', '#2a1a10', 0.75));
+    const lamp = (this.lamp = new THREE.SpotLight('#fff4e6', 540, 60, 0.68, 0.95, 2));
+    lamp.position.set(-4.2, 13.5, -3.6);
     lamp.castShadow = true;
     lamp.shadow.mapSize.set(hi ? 2048 : 1024, hi ? 2048 : 1024);
     lamp.shadow.bias = -0.0004;
@@ -614,7 +711,11 @@ class Table3D {
     lamp.shadow.camera.near = 6;
     lamp.shadow.camera.far = 24;
     s.add(lamp, lamp.target);
-    const rim = new THREE.DirectionalLight('#8fa6d8', 0.35);
+    // light from my side of the table: fills the hand and the front of the rail
+    const fill = new THREE.DirectionalLight('#fff6ea', 0.8);
+    fill.position.set(2, 9, 14);
+    s.add(fill);
+    const rim = new THREE.DirectionalLight('#9db6ea', 0.3);
     rim.position.set(-12, 8, -10);
     s.add(rim);
   }
@@ -622,6 +723,7 @@ class Table3D {
   #shared() {
     this.cardGeo = cardGeometry();
     this.haloGeo = new THREE.PlaneGeometry(HALO_W, HALO_H);
+    this.contactMat = contactMaterial();
     const hi = this.quality === 'high';
     this.texW = hi ? 384 : 256;
     this.texH = Math.round((this.texW * 350) / 250);
@@ -643,23 +745,12 @@ class Table3D {
     });
     this.tagGeo = new THREE.PlaneGeometry(0.5, 0.19);
     this.tagMat = new THREE.MeshBasicNodeMaterial({ map: tag, transparent: true, depthWrite: false });
-    this.logoTex = canvasTexture(512, 512, (g, w, h) => {
-      g.clearRect(0, 0, w, h);
-      g.strokeStyle = '#000';
-      g.fillStyle = '#000';
-      g.lineWidth = 5;
-      g.beginPath();
-      g.arc(w / 2, h / 2, w / 2 - 12, 0, Math.PI * 2);
-      g.stroke();
-      g.setLineDash([8, 10]);
-      g.lineWidth = 2.5;
-      g.beginPath();
-      g.arc(w / 2, h / 2, w / 2 - 30, 0, Math.PI * 2);
-      g.stroke();
-      g.textAlign = 'center';
-      g.font = '900 104px "Roboto Slab", Georgia, serif';
-      if ('letterSpacing' in g) g.letterSpacing = '26px';
-      g.fillText('ROOK', w / 2 + 13, h / 2 + 36);
+    this.logoTex = canvasTexture(1024, 1024, drawMedallion);
+    waitFonts().then(() => {
+      if (this.dead) return;
+      drawMedallion(this.logoTex.image.getContext('2d'), 1024, 1024);
+      this.logoTex.needsUpdate = true;
+      this.dirty = true;
     });
     this.logoTex.colorSpace = THREE.NoColorSpace;
   }
@@ -705,10 +796,14 @@ class Table3D {
   }
 
   #tokens() {
-    const side = new THREE.MeshStandardNodeMaterial({ color: '#b38a4a', roughness: 0.4, metalness: 0.35 });
+    const side = brassMaterial();
     const mk = (r, h, tex) => {
-      const top = new THREE.MeshStandardNodeMaterial({ map: tex, roughness: 0.45, metalness: 0 });
-      const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 48), [side, top, side]);
+      const top = new THREE.MeshStandardNodeMaterial({ map: tex, roughness: 0.6 });
+      const m = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.93, r, h, 64), [side, top, side]);
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(r * 0.94, 0.03, 12, 64).rotateX(Math.PI / 2), side);
+      rim.position.y = h / 2;
+      rim.castShadow = true;
+      m.add(rim);
       m.castShadow = true;
       m.receiveShadow = true;
       m.visible = false;
@@ -737,20 +832,28 @@ class Table3D {
       o.geometry?.dispose();
       for (const m of [].concat(o.material || [])) m.dispose?.();
     }
-    const d = (this.dims = mode === 'portrait' ? { a: 4.15, b: 6.35, r: 2.6, logo: 4.2 } : { a: 7.4, b: 4.45, r: 2.9, logo: 4.4 });
+    const d = (this.dims = mode === 'portrait' ? { a: 4.15, b: 6.35, r: 2.6, logo: 5.0 } : { a: 7.4, b: 4.45, r: 2.9, logo: 5.4 });
     const felt = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(roundRectShape(d.a + 0.2, d.b + 0.2, d.r + 0.2)), 12).rotateX(-Math.PI / 2), feltMaterial(d, this.logoTex));
     felt.receiveShadow = true;
     this.tableGroup.add(felt);
     // the rail: a ring extruded with a fat bevel, so it is round like a padded wood rim
     const ring = new THREE.Shape(roundRectShape(d.a + RAIL, d.b + RAIL, d.r + RAIL));
     ring.holes.push(new THREE.Path(roundRectShape(d.a + 0.12, d.b + 0.12, d.r + 0.12, true)));
-    const railGeo = new THREE.ExtrudeGeometry(ring, { depth: 0.16, bevelEnabled: true, bevelThickness: 0.17, bevelSize: 0.15, bevelSegments: 5, curveSegments: 24 });
+    const railGeo = new THREE.ExtrudeGeometry(ring, { depth: 0.16, bevelEnabled: true, bevelThickness: 0.2, bevelSize: 0.15, bevelSegments: 7, curveSegments: 24 });
     railGeo.rotateX(-Math.PI / 2);
     const rail = new THREE.Mesh(railGeo, woodMaterial(d));
     rail.position.y = 0.05;
     rail.castShadow = true;
     rail.receiveShadow = true;
     this.tableGroup.add(rail);
+    const lip = new THREE.Shape(roundRectShape(d.a + 0.06, d.b + 0.06, d.r + 0.06));
+    lip.holes.push(new THREE.Path(roundRectShape(d.a - 0.02, d.b - 0.02, d.r - 0.02, true)));
+    const lipGeo = new THREE.ExtrudeGeometry(lip, { depth: 0.05, bevelEnabled: true, bevelThickness: 0.03, bevelSize: 0.03, bevelSegments: 4, curveSegments: 24 });
+    lipGeo.rotateX(-Math.PI / 2);
+    const strip = new THREE.Mesh(lipGeo, brassMaterial());
+    strip.position.y = 0.02;
+    strip.receiveShadow = true;
+    this.tableGroup.add(strip);
     const apron = new THREE.ExtrudeGeometry(new THREE.Shape(roundRectShape(d.a + RAIL - 0.12, d.b + RAIL - 0.12, d.r + RAIL - 0.12)), { depth: 1.2, bevelEnabled: false, curveSegments: 24 });
     apron.rotateX(Math.PI / 2);
     const base = new THREE.Mesh(apron, woodMaterial(d, { dark: true }));
@@ -1183,6 +1286,10 @@ class Table3D {
   #decorate() {
     const d = this.desc || {};
     for (const c of this.cards) {
+      // one contact shadow per layer that shows: each trick card, each trick in a pile, the bottom of a stack
+      const pile = c.zone.startsWith('pile-');
+      c.lying = c.zone === 'trick' || (pile ? c.slot % (d.trickSize || 4) === 0 : !c.zone.startsWith('hand-') && c.zone !== 'limbo' && c.slot === 0);
+      c.contact.position.z = (c.zone === 'trick' ? -1 : 1) * (CT / 2 + 0.003); // under the card, whichever way up it lies
       if (c.zone === 'hand-bottom' && d.myHandIds) {
         const id = c.id;
         const playable = d.interactive && d.legal?.has(id);
@@ -1191,7 +1298,7 @@ class Table3D {
         if (mat) {
           if (mat.userData.dim.value !== dim) this.dirty = true;
           mat.userData.dim.value = dim;
-          mat.userData.gain.value = 3.1;
+          mat.userData.gain.value = HAND_GAIN;
         }
         if (d.selected?.has(id)) c.setHalo(0.9, '#ffcf5a');
         else if (d.hint?.has(id)) c.setHalo(1.05, '#6dffb8', 1);
@@ -1203,7 +1310,7 @@ class Table3D {
         const mat = c.id && this.faceMats.get(c.id);
         if (mat) {
           mat.userData.dim.value = 1;
-          mat.userData.gain.value = 1;
+          mat.userData.gain.value = TABLE_GAIN;
         }
         if (c.zone === 'trick' && d.taker === c.trickPos) c.setHalo(1.6, '#ffd166');
         else if (c.zone === 'trick' && d.winning === c.trickPos) c.setHalo(0.65, '#ffd166');
@@ -1214,7 +1321,7 @@ class Table3D {
     }
   }
 
-  // wooden tokens: the high bid / contract, the trump coin and the dealer button
+  // brass-rimmed coins: the high bid / contract, the trump coin and the dealer button
   #syncTokens(d, dur) {
     const s = this.spot;
     const now = performance.now();
@@ -1249,7 +1356,7 @@ class Table3D {
       const tex = this.bidTex;
       const key = `${d.bid.pos}|${d.bid.amount}|${d.bid.won}`;
       if (this.bidToken.userData.key !== key) {
-        drawBid(tex.image.getContext('2d'), tex.image.width, tex.image.height, d.bid.amount, d.bid.won);
+        drawBid(tex.image.getContext('2d'), TOKEN, TOKEN, d.bid.amount, d.bid.won);
         tex.needsUpdate = true;
       }
       place(this.bidToken, key, { p });
@@ -1463,6 +1570,8 @@ class Table3D {
       if (k >= 1) tok.userData.tw = null;
       active = true;
     }
+    // cards in flight have no contact shadow; it returns as they land
+    for (const c of this.cards) c.contact.visible = c.lying && !c.tw;
     // pulsing halos (the coach) keep a gentle 30 fps
     let pulsing = false;
     for (const c of this.cards) if (c.halo?.visible && c.halo.material.userData.pulse.value > 0) pulsing = true;

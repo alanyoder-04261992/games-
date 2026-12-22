@@ -123,7 +123,8 @@ public/                 ← the website (deploy this folder)
   games/rook/           Rook: engine.js, ai.js, ui.js, cards.js (art), rook.css, rules.html
   games/pinochle/       Pinochle: engine.js, ai.js, ui.js, cards.js (art), pinochle.css, rules.html
   games/euchre/         Euchre: engine.js, ai.js, ui.js, cards.js (art), euchre.css, rules.html
-  games/hexstead/       Hexstead: engine.js, ai.js, geometry.js, scene.js (3D board), ui.js, art.js
+  games/hexstead/       Hexstead: engine.js, ai.js, geometry.js, scene.js (3D board), props.js (scenery),
+                        surfaces.js (ground, sea, sky light, timber), ui.js, art.js
   games/escape-grind/   Escape the Grind: engine.js, ai.js, cards.js (decks, jobs), scene.js (3D),
                         textures.js (painted-in-code textures), ui.js (HUD, controller), escape.css
   games/broadside/      Broadside: engine.js, ai.js, scene.js (3D sea), ui.js, broadside.css, rules.html
