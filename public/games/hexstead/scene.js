@@ -1,31 +1,23 @@
 // Hexstead 3D board (three.js). Everything is modelled in code — no image or model files:
 // beveled terrain tiles with painted tops, harbors with piers and sailboats, painted wooden
 // homesteads, barns with silos, trails, a bandit in a wide-brim hat, and dice that tumble.
-// The scenery on the tiles (trees, sheep, wheat, kilns, quarries…) comes from props.js.
+// The scenery on the tiles (trees, sheep, wheat, kilns, quarries…) comes from props.js; the
+// ground, beach, sea, sky light and timber they are made of come from surfaces.js.
 import * as THREE from '../../vendor/three/three.webgpu.min.js';
 import { context, renderOutput, vec3, vec4, mix, texture, screenUV, uniform, rangeFogFactor } from '../../vendor/three/three.tsl.min.js';
 import { OrbitControls } from '../../vendor/three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from '../../vendor/three/addons/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from '../../vendor/three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from '../../vendor/three/addons/utils/BufferGeometryUtils.js';
 import { board as islandGeometry, PIPS } from './geometry.js';
 import { SEAT_COLORS, RES_ICON, RES_COLORS, svgUrl } from './art.js';
-import { makeKit, decorate, Batcher } from './props.js';
+import { makeKit, decorate, decorateBeach, Batcher } from './props.js';
+import { makeSurfaces, beachGeometry, seaGeometry, shoreHeight, coastAt, skyScene } from './surfaces.js';
 
 const BASE = 0.12; // top of the sandy island
 const TILE_H = 0.16;
 const BEVEL = 0.035;
 const TOP = BASE + TILE_H + BEVEL; // walking surface of a tile
-// base, dark, light. Picked so every terrain reads apart at a glance: deep woodland green vs
-// bright spring pasture, golden-amber wheat that no longer melts into the beach, warm terracotta
-// clay, cool blue-slate quarry, and pale dune desert.
-const TERRAIN_COLORS = {
-  forest: ['#2b5f36', '#1d4628', '#3d7a45'],
-  pasture: ['#84c24c', '#69a83a', '#a3d76a'],
-  fields: ['#e2a930', '#c58a1a', '#f2c65a'],
-  clay: ['#c8623a', '#a24726', '#de7d50'],
-  quarry: ['#86909c', '#69727e', '#a6afba'],
-  desert: ['#ecd5a6', '#dcbd86', '#f6e6c2'],
-};
+const TERRAINS = ['forest', 'pasture', 'fields', 'clay', 'quarry', 'desert'];
 
 // ---------------------------------------------------------------------
 // small helpers
@@ -88,151 +80,9 @@ function untoneNode(rgb) {
   return m(ACES_IN_INV, v).mul(0.6 / EXPOSURE).max(0);
 }
 
-// tileable noise built from integer-frequency waves
-function waveNoise(seed, w, h) {
-  const r = seeded(seed);
-  const waves = Array.from({ length: 14 }, () => ({
-    fx: Math.floor(r() * 9) - 4 || 1,
-    fy: Math.floor(r() * 9) - 4 || 2,
-    ph: r() * Math.PI * 2,
-    a: 0.4 + r(),
-  }));
-  return (x, y) => {
-    let v = 0;
-    for (const k of waves) v += k.a * Math.sin(((k.fx * x) / w + (k.fy * y) / h) * Math.PI * 2 + k.ph);
-    return v;
-  };
-}
-
 // ---------------------------------------------------------------------
 // textures
 // ---------------------------------------------------------------------
-function terrainTexture(t, seed) {
-  const [base, dark, light] = TERRAIN_COLORS[t];
-  return canvasTexture(512, 512, (g, w, h) => {
-    const r = seeded(seed);
-    g.fillStyle = base;
-    g.fillRect(0, 0, w, h);
-    const blot = (color, n, rmin, rmax, alpha) => {
-      g.globalAlpha = alpha;
-      g.fillStyle = color;
-      for (let i = 0; i < n; i++) {
-        g.beginPath();
-        g.ellipse(r() * w, r() * h, rmin + r() * (rmax - rmin), rmin + r() * (rmax - rmin), r() * 3, 0, Math.PI * 2);
-        g.fill();
-      }
-      g.globalAlpha = 1;
-    };
-    blot(dark, 60, 14, 60, 0.35);
-    blot(light, 60, 10, 46, 0.28);
-    if (t === 'fields') {
-      g.strokeStyle = dark;
-      g.globalAlpha = 0.55;
-      g.lineWidth = 6;
-      for (let y = -w; y < w * 2; y += 26) {
-        g.beginPath();
-        g.moveTo(0, y);
-        g.lineTo(w, y + w * 0.35);
-        g.stroke();
-      }
-      g.globalAlpha = 1;
-    }
-    if (t === 'pasture' || t === 'forest') {
-      g.strokeStyle = t === 'pasture' ? light : dark;
-      g.globalAlpha = 0.5;
-      g.lineWidth = 2;
-      for (let i = 0; i < 1600; i++) {
-        const x = r() * w, y = r() * h;
-        g.beginPath();
-        g.moveTo(x, y);
-        g.lineTo(x + (r() - 0.5) * 6, y - 4 - r() * 7);
-        g.stroke();
-      }
-      g.globalAlpha = 1;
-    }
-    if (t === 'clay') {
-      g.strokeStyle = '#7a3519';
-      g.globalAlpha = 0.45;
-      g.lineWidth = 2.5;
-      for (let i = 0; i < 50; i++) {
-        let x = r() * w, y = r() * h;
-        g.beginPath();
-        g.moveTo(x, y);
-        for (let k = 0; k < 4; k++) g.lineTo((x += (r() - 0.5) * 50), (y += (r() - 0.5) * 50));
-        g.stroke();
-      }
-      g.globalAlpha = 1;
-    }
-    if (t === 'quarry') blot('#54595f', 140, 3, 12, 0.5);
-    if (t === 'desert') {
-      g.strokeStyle = '#c29d5e';
-      g.globalAlpha = 0.45;
-      g.lineWidth = 3;
-      for (let y = 0; y < h; y += 22) {
-        g.beginPath();
-        for (let x = 0; x <= w; x += 8) g.lineTo(x, y + Math.sin(x / 40 + y) * 7);
-        g.stroke();
-      }
-      g.globalAlpha = 1;
-    }
-    // speckle grain
-    const img = g.getImageData(0, 0, w, h);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const n = (r() - 0.5) * 22;
-      img.data[i] += n;
-      img.data[i + 1] += n;
-      img.data[i + 2] += n;
-    }
-    g.putImageData(img, 0, 0);
-  });
-}
-
-function sandTexture() {
-  return canvasTexture(
-    512,
-    512,
-    (g, w, h) => {
-      const r = seeded(77);
-      g.fillStyle = '#e6cf9a';
-      g.fillRect(0, 0, w, h);
-      const img = g.getImageData(0, 0, w, h);
-      for (let i = 0; i < img.data.length; i += 4) {
-        const n = (r() - 0.5) * 30;
-        img.data[i] += n;
-        img.data[i + 1] += n * 0.9;
-        img.data[i + 2] += n * 0.7;
-      }
-      g.putImageData(img, 0, 0);
-    },
-    { repeat: true },
-  );
-}
-
-function waterNormals() {
-  const S = 256;
-  const n = waveNoise(11, S, S);
-  return canvasTexture(
-    S,
-    S,
-    (g) => {
-      const img = g.createImageData(S, S);
-      for (let y = 0; y < S; y++)
-        for (let x = 0; x < S; x++) {
-          const dx = n(x + 1, y) - n(x - 1, y);
-          const dy = n(x, y + 1) - n(x, y - 1);
-          const len = Math.hypot(dx, dy, 2.4);
-          const i = (y * S + x) * 4;
-          img.data[i] = ((-dx / len) * 0.5 + 0.5) * 255;
-          img.data[i + 1] = ((-dy / len) * 0.5 + 0.5) * 255;
-          img.data[i + 2] = ((2.4 / len) * 0.5 + 0.5) * 255;
-          img.data[i + 3] = 255;
-        }
-      g.putImageData(img, 0, 0);
-    },
-    { srgb: false, repeat: true },
-  );
-}
-
 function skyTexture() {
   return canvasTexture(8, 512, (g, w, h) => {
     const gr = g.createLinearGradient(0, 0, 0, h);
@@ -253,7 +103,16 @@ function tokenTexture(num) {
     gr.addColorStop(1, '#e4d3ad');
     g.fillStyle = gr;
     g.fillRect(0, 0, w, w);
-    g.strokeStyle = '#b89b67';
+    // a slice of pale wood: faint growth rings, off-centre, and a few drying cracks
+    const r = seeded(num * 31 + 5);
+    for (let k = 1; k < 24; k++) {
+      g.strokeStyle = `rgba(140,100,50,${0.05 + r() * 0.13})`;
+      g.lineWidth = 1 + r() * 2;
+      g.beginPath();
+      g.ellipse(c + 10 - k * 0.4, c - 7 + k * 0.3, k * 5.7, k * (5.3 + r() * 0.4), r() * 0.4, 0, Math.PI * 2);
+      g.stroke();
+    }
+    g.strokeStyle = '#a5834e';
     g.lineWidth = 6;
     g.beginPath();
     g.arc(c, c, c - 14, 0, Math.PI * 2);
@@ -392,14 +251,21 @@ const UP = new THREE.Vector3(0, 1, 0);
 // ---------------------------------------------------------------------
 // player pieces
 // ---------------------------------------------------------------------
-function pieceMaterials(color) {
+// Built, not moulded: painted clapboard and barn boards, shingled roofs a shade darker, a stone
+// footing, glass that catches the sky. The player's colour stays the main thing you see.
+function pieceMaterials(color, surf) {
   const c = new THREE.Color(color);
   return {
-    body: new THREE.MeshPhysicalMaterial({ color: c, roughness: 0.42, clearcoat: 0.6, clearcoatRoughness: 0.35 }),
-    roof: new THREE.MeshPhysicalMaterial({ color: c.clone().multiplyScalar(0.62), roughness: 0.5, clearcoat: 0.4 }),
-    trim: std('#fbf8f0', { roughness: 0.5 }),
-    metal: new THREE.MeshStandardMaterial({ color: '#c9ced4', roughness: 0.35, metalness: 0.7 }),
+    body: surf.siding(c, 'lap'),
+    boards: surf.siding(c, 'batten'),
+    roof: surf.shingles(c.clone().multiplyScalar(0.5)),
+    road: surf.paintedLog(c),
+    trim: std('#ece6d8', { roughness: 0.7 }),
+    glass: new THREE.MeshStandardMaterial({ color: '#1b2a36', roughness: 0.08, metalness: 0.2 }),
+    metal: new THREE.MeshStandardMaterial({ color: '#aab0b5', roughness: 0.42, metalness: 0.75 }),
     dark: std('#3a2c22'),
+    stone: surf.stone('#8d8a83'),
+    brick: surf.stone('#8a4a35'),
   };
 }
 
@@ -411,65 +277,85 @@ function prism(shapePts, depth) {
 }
 
 function makePieceGeos() {
+  const box = (w, h, d, x = 0, y = 0, z = 0) => new THREE.BoxGeometry(w, h, d).translate(x, y, z);
+  // a sash window facing +z: frame, and the glass set in it with a cross of glazing bars
+  const windowFrame = (w, h) => mergeGeometries([
+    box(w + 0.012, 0.007, 0.01, 0, h / 2 + 0.002, 0), box(w + 0.018, 0.008, 0.014, 0, -h / 2 - 0.002, 0.001),
+    box(0.007, h, 0.01, -w / 2, 0, 0), box(0.007, h, 0.01, w / 2, 0, 0), box(0.0035, h, 0.007), box(w, 0.0035, 0.007),
+  ]);
   return {
-    road: new RoundedBoxGeometry(0.56, 0.07, 0.1, 2, 0.022),
-    houseBody: new RoundedBoxGeometry(0.2, 0.15, 0.17, 2, 0.012).translate(0, 0.075, 0),
-    houseRoof: prism([[-0.125, 0], [0, 0.11], [0.125, 0]], 0.21).translate(0, 0.148, 0),
-    chimney: new THREE.BoxGeometry(0.03, 0.07, 0.03).translate(0.05, 0.22, -0.03),
-    door: new THREE.BoxGeometry(0.045, 0.075, 0.006).translate(0, 0.038, 0.088),
-    window: new THREE.BoxGeometry(0.006, 0.04, 0.04),
-    barnBody: new RoundedBoxGeometry(0.3, 0.2, 0.24, 2, 0.014).translate(0, 0.1, 0),
-    barnRoof: prism([[-0.17, 0], [-0.14, 0.085], [0, 0.15], [0.14, 0.085], [0.17, 0]], 0.28).translate(0, 0.198, 0),
-    barnDoor: new THREE.BoxGeometry(0.11, 0.13, 0.006).translate(0, 0.067, 0.122),
-    barnX: new THREE.BoxGeometry(0.15, 0.012, 0.004),
-    silo: new THREE.CylinderGeometry(0.058, 0.058, 0.3, 18).translate(0, 0.15, 0),
-    siloCap: new THREE.SphereGeometry(0.06, 18, 9, 0, Math.PI * 2, 0, Math.PI / 2).translate(0, 0.3, 0),
-    siloBand: new THREE.TorusGeometry(0.059, 0.005, 6, 24).rotateX(Math.PI / 2),
+    road: new RoundedBoxGeometry(0.56, 0.062, 0.088, 3, 0.02),
+    footing: box(0.212, 0.026, 0.182, 0, 0.013, 0),
+    houseBody: box(0.2, 0.15, 0.17, 0, 0.085, 0),
+    gable: prism([[-0.1, 0], [0, 0.094], [0.1, 0]], 0.158).translate(0, 0.155, 0),
+    houseRoof: mergeGeometries([-1, 1].map((k) => new THREE.BoxGeometry(0.168, 0.013, 0.214, 1, 1, 1).rotateZ(-k * 0.754).translate(k * 0.0605, 0.2065, 0))),
+    corners: mergeGeometries([[-1, -1], [-1, 1], [1, -1], [1, 1]].map(([i, k]) => box(0.012, 0.135, 0.012, i * 0.0975, 0.0935, k * 0.0825))),
+    chimney: box(0.032, 0.115, 0.032, 0.05, 0.225, -0.04),
+    chimneyCap: box(0.04, 0.009, 0.04, 0.05, 0.285, -0.04),
+    door: box(0.044, 0.082, 0.008, 0, 0.066, 0.0865),
+    doorFrame: mergeGeometries([box(0.007, 0.088, 0.012, -0.025, 0.069, 0.0865), box(0.007, 0.088, 0.012, 0.025, 0.069, 0.0865), box(0.058, 0.008, 0.014, 0, 0.114, 0.087)]),
+    step: box(0.062, 0.014, 0.034, 0, 0.007, 0.105),
+    pane: new THREE.PlaneGeometry(0.034, 0.044),
+    frame: windowFrame(0.034, 0.044),
+    barnFooting: box(0.312, 0.024, 0.252, -0.04, 0.012, 0),
+    barnBody: box(0.3, 0.19, 0.24, -0.04, 0.115, 0),
+    barnGable: prism([[-0.15, 0], [-0.128, 0.072], [0, 0.136], [0.128, 0.072], [0.15, 0]], 0.228).translate(-0.04, 0.208, 0),
+    // gambrel roof: two pitches each side
+    barnRoof: mergeGeometries([-1, 1].flatMap((k) => [
+      new THREE.BoxGeometry(0.094, 0.013, 0.284).rotateZ(-k * 1.2).translate(k * 0.146 - 0.04, 0.2445, 0),
+      new THREE.BoxGeometry(0.15, 0.013, 0.284).rotateZ(-k * 0.464).translate(k * 0.065 - 0.04, 0.32, 0),
+    ])),
+    barnDoor: mergeGeometries([
+      box(0.118, 0.008, 0.01, -0.04, 0.155, 0.122), box(0.118, 0.008, 0.01, -0.04, 0.03, 0.122), box(0.008, 0.13, 0.01, -0.097, 0.092, 0.122),
+      box(0.008, 0.13, 0.01, 0.017, 0.092, 0.122), box(0.006, 0.13, 0.01, -0.04, 0.092, 0.122),
+      ...[-1, 1].flatMap((k) => [-1, 1].map((q) => new THREE.BoxGeometry(0.134, 0.007, 0.008).rotateZ(q * 1.17).translate(-0.04 + k * 0.0285, 0.092, 0.122))),
+    ]),
+    barnCorners: mergeGeometries([[-1, -1], [-1, 1], [1, -1], [1, 1]].map(([i, k]) => box(0.014, 0.186, 0.014, i * 0.147 - 0.04, 0.115, k * 0.117))),
+    loft: box(0.044, 0.044, 0.006, -0.04, 0.245, 0.1165),
+    loftFrame: windowFrame(0.044, 0.044).translate(-0.04, 0.245, 0.119),
+    silo: new THREE.CylinderGeometry(0.058, 0.058, 0.3, 24).translate(0, 0.15, 0),
+    siloCap: new THREE.SphereGeometry(0.06, 24, 10, 0, Math.PI * 2, 0, Math.PI / 2).translate(0, 0.3, 0),
+    siloBand: mergeGeometries([0.05, 0.1, 0.15, 0.2, 0.25].map((y) => new THREE.TorusGeometry(0.0585, 0.0028, 5, 24).rotateX(Math.PI / 2).translate(0, y, 0))),
   };
 }
 
-function buildHouse(geos, mats) {
+// One building = one mesh per material. The parts are merged once, the first time the building
+// is needed, and shared by every player: [geometry, material name, x, y, z, turn].
+function mergeParts(parts) {
+  const by = new Map();
+  for (const [geo, mat, x = 0, y = 0, z = 0, ry = 0] of parts) {
+    const g = geo.index ? geo.toNonIndexed() : geo.clone();
+    if (!by.has(mat)) by.set(mat, []);
+    by.get(mat).push(g.rotateY(ry).translate(x, y, z));
+  }
+  return [...by].map(([mat, list]) => [mat, mergeGeometries(list)]);
+}
+const houseParts = (q) => [
+  [q.footing, 'stone'], [q.houseBody, 'body'], [q.gable, 'body'], [q.houseRoof, 'roof'], [q.corners, 'trim'], [q.chimney, 'brick'], [q.chimneyCap, 'stone'],
+  [q.door, 'dark'], [q.doorFrame, 'trim'], [q.step, 'stone'],
+  // a window each side of the door and one on each side wall
+  ...[[-0.062, 0.1, 0.0862, 0], [0.062, 0.1, 0.0862, 0], [0.1012, 0.1, 0, Math.PI / 2], [-0.1012, 0.1, 0, -Math.PI / 2]].flatMap((at) => [[q.pane, 'glass', ...at], [q.frame, 'trim', ...at]]),
+];
+const barnParts = (q) => [
+  [q.barnFooting, 'stone'], [q.barnBody, 'boards'], [q.barnGable, 'boards'], [q.barnRoof, 'roof'], [q.barnCorners, 'trim'], [q.barnDoor, 'trim'],
+  [q.loft, 'dark'], [q.loftFrame, 'trim'], [q.silo, 'metal', 0.17, 0, -0.04], [q.siloCap, 'roof', 0.17, 0, -0.04], [q.siloBand, 'dark', 0.17, 0, -0.04],
+];
+function build(merged, mats) {
   const g = new THREE.Group();
-  const add = (geo, m, f) => {
-    const mesh = new THREE.Mesh(geo, m);
-    mesh.castShadow = true;
+  for (const [name, geo] of merged) {
+    const mesh = new THREE.Mesh(geo, mats[name]);
+    mesh.castShadow = name !== 'glass';
     mesh.receiveShadow = true;
-    if (f) f(mesh);
     g.add(mesh);
-  };
-  add(geos.houseBody, mats.body);
-  add(geos.houseRoof, mats.roof);
-  add(geos.chimney, mats.dark);
-  add(geos.door, mats.trim);
-  add(geos.window, mats.trim, (m) => m.position.set(0.101, 0.09, 0));
-  add(geos.window, mats.trim, (m) => m.position.set(-0.101, 0.09, 0));
+  }
   return g;
 }
-
-function buildBarn(geos, mats) {
-  const g = new THREE.Group();
-  const add = (geo, m, f) => {
-    const mesh = new THREE.Mesh(geo, m);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    if (f) f(mesh);
-    g.add(mesh);
-    return mesh;
-  };
-  add(geos.barnBody, mats.body, (m) => m.position.x = -0.04);
-  add(geos.barnRoof, mats.roof, (m) => m.position.x = -0.04);
-  add(geos.barnDoor, mats.trim, (m) => m.position.x = -0.04);
-  add(geos.barnX, mats.body, (m) => m.position.set(-0.04, 0.067, 0.126)).rotation.z = 0.72;
-  add(geos.barnX, mats.body, (m) => m.position.set(-0.04, 0.067, 0.126)).rotation.z = -0.72;
-  add(geos.silo, mats.metal, (m) => m.position.set(0.17, 0, -0.04));
-  add(geos.siloCap, mats.roof, (m) => m.position.set(0.17, 0, -0.04));
-  for (const y of [0.08, 0.16, 0.24]) add(geos.siloBand, mats.dark, (m) => m.position.set(0.17, y, -0.04));
-  return g;
-}
+const buildHouse = (geos, mats) => build((geos.house ||= mergeParts(houseParts(geos))), mats);
+const buildBarn = (geos, mats) => build((geos.barn ||= mergeParts(barnParts(geos))), mats);
 
 function buildBandit() {
   const g = new THREE.Group();
-  const coat = new THREE.MeshPhysicalMaterial({ color: '#2a2a30', roughness: 0.38, metalness: 0.25, clearcoat: 0.5 });
+  const coat = std('#26242a', { roughness: 0.78 });
   const pts = [
     [0, 0], [0.12, 0], [0.13, 0.02], [0.11, 0.05], [0.085, 0.16], [0.07, 0.27], [0.055, 0.31], [0.05, 0.33], [0, 0.33],
   ].map(([x, y]) => new THREE.Vector2(x, y));
@@ -532,8 +418,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   const fogNear = uniform(22), fogFar = uniform(52);
   const fogColor = vec3(0xd9 / 255, 0xe6 / 255, 0xec / 255);
   let pmrem = null;
-  // r181–r186 PBR made diffuse surfaces a little darker; 0.55 (was 0.5) matches the old look
-  scene.environmentIntensity = 0.55;
+  scene.environmentIntensity = 0.62;
 
   const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 120);
   const controls = new OrbitControls(camera, el);
@@ -551,8 +436,8 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   // a warm late-morning sun, a little lower than overhead so trees, sheep and peaks throw
   // longer shadows that show their shape; sky-blue from above, earthy bounce from below
   const SUN_AT = new THREE.Vector3(-7, 10.5, 5.5);
-  scene.add(new THREE.HemisphereLight('#d2e8ff', '#6e5d3c', 0.8));
-  const sun = new THREE.DirectionalLight('#ffe8c2', 2.75);
+  scene.add(new THREE.HemisphereLight('#cfe2ff', '#6e6146', 0.35));
+  const sun = new THREE.DirectionalLight('#ffe6c4', 3.5);
   sun.position.copy(SUN_AT);
   sun.castShadow = true;
   sun.shadow.mapSize.set(3072, 3072);
@@ -560,60 +445,20 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   sun.shadow.bias = -0.0004;
   sun.shadow.normalBias = 0.02;
   sun.shadow.radius = 1.4; // soft edges, but tight enough for a sheep's or a stalk's shadow
+  sun.shadow.autoUpdate = false; // redrawn from frame() as often as the board needs
   scene.add(sun);
   // a soft, cool fill from the far side so the shaded faces of peaks, trees and barns keep
   // their colour instead of going muddy (no shadows: it only lifts)
-  const fill = new THREE.DirectionalLight('#bcd8ff', 0.55);
+  const fill = new THREE.DirectionalLight('#bcd8ff', 0.3);
   fill.position.set(7, 5, -6);
   scene.add(fill);
 
-  // ocean
-  const normals = waterNormals();
-  normals.repeat.set(10, 10);
-  const water = new THREE.Mesh(
-    new THREE.CircleGeometry(60, 64).rotateX(-Math.PI / 2),
-    new THREE.MeshPhysicalMaterial({ color: '#1d6f9a', roughness: 0.12, metalness: 0.05, normalMap: normals, normalScale: new THREE.Vector2(0.35, 0.35), clearcoat: 1, clearcoatRoughness: 0.08 }),
-  );
+  // sea and beach: shaped to the island in fitIsland()
+  const surf = makeSurfaces({ top: TOP });
+  const water = new THREE.Mesh(seaGeometry(1, 1, BASE), surf.sea);
   water.receiveShadow = true;
   scene.add(water);
-  const lagoon = new THREE.Mesh(
-    new THREE.RingGeometry(4.6, 7.4, 96).rotateX(-Math.PI / 2),
-    new THREE.MeshBasicMaterial({
-      map: canvasTexture(512, 8, (g, w) => {
-        const gr = g.createLinearGradient(0, 0, w, 0);
-        gr.addColorStop(0, 'rgba(110,232,214,0.82)');
-        gr.addColorStop(0.35, 'rgba(60,196,206,0.4)');
-        gr.addColorStop(1, 'rgba(40,140,180,0)');
-        g.fillStyle = gr;
-        g.fillRect(0, 0, w, 8);
-      }),
-      transparent: true,
-      depthWrite: false,
-    }),
-  );
-  // map the gradient across the ring's radius
-  {
-    const uv = lagoon.geometry.attributes.uv;
-    const pos = lagoon.geometry.attributes.position;
-    for (let i = 0; i < uv.count; i++) {
-      const rr = Math.hypot(pos.getX(i), pos.getZ(i));
-      uv.setXY(i, (rr - 4.6) / 2.8, 0.5);
-    }
-  }
-  lagoon.position.y = 0.006;
-  scene.add(lagoon);
-  const foam = new THREE.Mesh(
-    new THREE.RingGeometry(4.7, 4.95, 96).rotateX(-Math.PI / 2),
-    new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.55, depthWrite: false }),
-  );
-  foam.position.y = 0.012;
-  scene.add(foam);
-
-  // island
-  const sandTex = sandTexture();
-  sandTex.repeat.set(3, 3);
-  const island = new THREE.Mesh(new THREE.CylinderGeometry(4.72, 5.05, 0.5, 72), std('#e4cb93', { map: sandTex, roughness: 1 }));
-  island.position.y = BASE - 0.25;
+  const island = new THREE.Mesh(beachGeometry(1, 1, BASE), surf.beach);
   island.receiveShadow = true;
   scene.add(island);
 
@@ -628,7 +473,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   const fx = new THREE.Group();
   scene.add(fx);
 
-  const kit = makeKit();
+  const kit = makeKit(surf);
   // kiln smoke: a few soft puffs per chimney, cycling up and drifting with the breeze
   const smokeTex = canvasTexture(64, 64, (g, w) => {
     const gr = g.createRadialGradient(w / 2, w / 2, 2, w / 2, w / 2, w / 2);
@@ -642,13 +487,13 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   function addSmoke([x, y, z]) {
     const ph = Math.random();
     for (let i = 0; i < 6; i++) {
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: smokeTex, color: '#ece7df', transparent: true, depthWrite: false, opacity: 0 }));
+      const sp = new THREE.Sprite(own(new THREE.SpriteMaterial({ map: smokeTex, color: '#ece7df', transparent: true, depthWrite: false, opacity: 0 })));
       board.add(sp);
       smoke.push({ sp, x, y, z, ph: ph + i / 6 });
     }
   }
   const pieceGeos = makePieceGeos();
-  const seatMats = SEAT_COLORS.map(pieceMaterials);
+  const seatMats = SEAT_COLORS.map((c) => pieceMaterials(c, surf));
   const hexShape = new THREE.Shape();
   for (let i = 0; i < 6; i++) {
     const a = ((60 * i - 30) * Math.PI) / 180;
@@ -659,9 +504,15 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   hexShape.closePath();
   const hexGeo = new THREE.ExtrudeGeometry(hexShape, { depth: TILE_H, bevelEnabled: true, bevelThickness: BEVEL, bevelSize: BEVEL, bevelSegments: 3, curveSegments: 1 });
   hexGeo.rotateX(-Math.PI / 2);
-  const tileSide = std('#7a5a3a', { roughness: 0.85 });
+  const tileSides = Object.fromEntries(TERRAINS.map((t) => [t, surf.side(t)]));
+  const tileTops = Object.fromEntries(TERRAINS.map((t) => [t, surf.terrain(t)]));
   const tokenGeo = new THREE.CylinderGeometry(0.27, 0.27, 0.045, 48);
-  const tokenSide = std('#e8d8b2', { roughness: 0.6 });
+  const tokenSide = surf.stone('#8a6a45'); // bark
+
+  const plank = surf.planks('#9c8263', { width: 0.052, axis: 'z' });
+  const gangplank = surf.planks('#9c8263', { width: 0.03, axis: 'x' });
+  const postMat = surf.planks('#5e4a36', { width: 0.2 });
+  const stretch = { x: 1, z: 1 }; // how far the island is drawn out from the standard shape
 
   let tiles = [];
   let tokens = [];
@@ -676,6 +527,11 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   let ghost = null;
   let destroyed = false;
 
+  // Things made for one island only. A rematch deals a new one, so they are freed then; without
+  // that a tablet's graphics memory fills up over an evening of games.
+  let perBoard = [];
+  const own = (thing) => (perBoard.push(thing), thing);
+
   function setBoard(view) {
     const key = JSON.stringify(view.hexes) + JSON.stringify(view.harbors);
     if (key === boardKey) return;
@@ -684,23 +540,17 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     ({ HEXES, VERTS, EDGES, HARBOR_SLOTS } = g);
     fitIsland(g);
     board.clear();
+    perBoard.forEach((thing) => thing.dispose());
+    perBoard = [];
     smoke = [];
     tiles = [];
     tokens = [];
     boats = [];
-    const tileMats = {};
-    for (const t of Object.keys(TERRAIN_COLORS)) {
-      const tex = terrainTexture(t, t.length * 17);
-      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-      tex.repeat.set(0.5, 0.5);
-      tex.offset.set(0.5, 0.5);
-      tileMats[t] = std('#ffffff', { map: tex, roughness: 0.92, emissive: '#000000' });
-    }
     const batch = new Batcher();
     view.hexes.forEach((h, i) => {
       const hx = HEXES[i];
-      const top = tileMats[h.t].clone();
-      const tile = new THREE.Mesh(hexGeo, [top, tileSide]);
+      const top = own(tileTops[h.t].clone()); // its own copy: tiles light up and dim one by one
+      const tile = new THREE.Mesh(hexGeo, [top, tileSides[h.t]]);
       tile.position.set(hx.x, BASE, hx.z);
       tile.receiveShadow = true;
       tile.castShadow = true;
@@ -710,8 +560,8 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       for (const p of decorate(batch, kit, h.t, hx, i * 97 + 13, TOP).smoke) addSmoke(p);
       if (h.n) {
         // a little self-light keeps the numbers crisp and cream-white under the tone mapping
-        const face = tokenTexture(h.n);
-        const tok = new THREE.Mesh(tokenGeo, [tokenSide, std('#ffffff', { map: face, emissive: '#ffffff', emissiveMap: face, emissiveIntensity: 0.28, roughness: 0.55 }), tokenSide]);
+        const face = own(tokenTexture(h.n));
+        const tok = new THREE.Mesh(tokenGeo, [tokenSide, own(std('#ffffff', { map: face, emissive: '#ffffff', emissiveMap: face, emissiveIntensity: 0.28, roughness: 0.55 })), tokenSide]);
         tok.position.set(hx.x, TOP + 0.022, hx.z);
         tok.rotation.y = Math.PI / 2;
         tok.castShadow = true;
@@ -719,26 +569,37 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
         tok.userData = { baseY: tok.position.y, num: h.n, hex: i };
         board.add(tok);
         tokens.push(tok);
+        batch.shade(hx.x, hx.z, 0.4, 0.75);
       }
     });
+    // the beach: keep clear of the lots, the piers and where the dice land
+    const piers = view.harbors.map((hb) => HARBOR_SLOTS[hb.slot]);
+    const polar = (x, z) => [Math.hypot(x / stretch.x, z / stretch.z), Math.atan2(z / stretch.z, x / stretch.x)];
+    decorateBeach(batch, kit, 77, {
+      spot: (a, d) => [Math.cos(a) * (coastAt(a) + d) * stretch.x, Math.sin(a) * (coastAt(a) + d) * stretch.z],
+      ground: (x, z) => shoreHeight(...polar(x, z), BASE),
+      free: (x, z) =>
+        HEXES.every((q) => Math.hypot(q.x - x, q.z - z) > 1.04) &&
+        DICE_REST.every((q) => Math.hypot(q.x - x, q.z - z) > 0.42) &&
+        piers.every((q) => Math.hypot(q.x + q.nx * 0.45 - x, q.z + q.nz * 0.45 - z) > 0.62),
+    });
+    surf.setShade(batch.spots, 2 * Math.max(5.6 * stretch.x, 5.6 * stretch.z), HEXES);
     batch.build(board);
+    board.children.forEach((m) => m.isInstancedMesh && own(m)); // the copies' positions; shapes are shared
 
     // harbors: a pier out to sea, planks to the two corners, a sign and a boat
-    const plank = std('#9a6a3e', { roughness: 0.8 });
-    const postMat = std('#5a3a20');
     const r = seeded(5);
     view.harbors.forEach((hb) => {
       const slot = HARBOR_SLOTS[hb.slot];
       const ang = Math.atan2(slot.nz, slot.nx);
       const grp = new THREE.Group();
-      const deck = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.035, 0.2), plank);
+      const deck = new THREE.Mesh(own(new THREE.BoxGeometry(0.62, 0.035, 0.2)), plank);
       deck.position.set(0.55, BASE + 0.02, 0);
       grp.add(deck);
-      for (const [px, pz] of [[0.32, 0.09], [0.32, -0.09], [0.84, 0.09], [0.84, -0.09]]) {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.3, 6), postMat);
-        post.position.set(px, BASE - 0.08, pz);
-        grp.add(post);
-      }
+      const posts = [[0.32, 0.09], [0.32, -0.09], [0.84, 0.09], [0.84, -0.09]].map(([px, pz]) => new THREE.CylinderGeometry(0.018, 0.018, 0.3, 7).translate(px, BASE - 0.08, pz));
+      // and the pole that holds the sign up from the water
+      posts.push(new THREE.CylinderGeometry(0.014, 0.018, 0.4, 7).translate(0.95, 0.1, 0));
+      grp.add(new THREE.Mesh(own(mergeGeometries(posts)), postMat));
       grp.position.set(slot.x, 0, slot.z);
       grp.rotation.y = -ang;
       grp.traverse((m) => m.isMesh && ((m.castShadow = true), (m.receiveShadow = true)));
@@ -748,7 +609,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
         const vx = VERTS[v].x, vz = VERTS[v].z;
         const ex = slot.x + slot.nx * 0.3, ez = slot.z + slot.nz * 0.3;
         const len = Math.hypot(ex - vx, ez - vz);
-        const g = new THREE.Mesh(new THREE.BoxGeometry(len, 0.02, 0.06), plank);
+        const g = new THREE.Mesh(own(new THREE.BoxGeometry(len, 0.02, 0.06)), gangplank);
         g.position.set((vx + ex) / 2, BASE + 0.012, (vz + ez) / 2);
         g.rotation.y = -Math.atan2(ez - vz, ex - vx);
         g.castShadow = g.receiveShadow = true;
@@ -756,18 +617,19 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       }
       // shown in its own colours (no tone mapping) and never faded by the haze, so the far
       // harbors' rates stay as readable as the near ones
-      const sign = new THREE.Sprite(new THREE.SpriteMaterial({ map: harborSign(hb.type), depthWrite: false, toneMapped: false, fog: false }));
+      const sign = new THREE.Sprite(own(new THREE.SpriteMaterial({ map: own(harborSign(hb.type)), depthWrite: false, toneMapped: false, fog: false })));
       sign.scale.set(0.66, 0.66, 1);
       sign.position.set(slot.x + slot.nx * 0.95, 0.62, slot.z + slot.nz * 0.95);
       sign.renderOrder = 2;
       board.add(sign);
-      // a post holding the sign up from the water
-      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.018, 0.34, 6), postMat);
-      pole.position.set(sign.position.x, 0.13, sign.position.z);
-      pole.castShadow = true;
-      board.add(pole);
       const boat = buildBoat(r);
-      boat.position.set(slot.x + slot.nx * 1.35 + slot.nz * 0.35, 0, slot.z + slot.nz * 1.35 - slot.nx * 0.35);
+      boat.traverse((m) => m.isMesh && (own(m.geometry), own(m.material)));
+      // moored just off the pier, far enough out to float
+      let out = 1.35;
+      const moor = () => [slot.x + slot.nx * out + slot.nz * 0.35, slot.z + slot.nz * out - slot.nx * 0.35];
+      while (out < 3 && shoreHeight(...polar(...moor()), BASE) > -0.09) out += 0.05;
+      const [bx, bz] = moor();
+      boat.position.set(bx, 0, bz);
       boat.rotation.y = -ang + Math.PI / 2 + (r() - 0.5);
       boat.userData = { phase: r() * 6 };
       board.add(boat);
@@ -784,7 +646,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     let obj;
     if (kind === 'road') {
       const e = EDGES[id];
-      obj = new THREE.Mesh(pieceGeos.road, mats.body);
+      obj = new THREE.Mesh(pieceGeos.road, mats.road);
       obj.castShadow = obj.receiveShadow = true;
       obj.position.set(e.x, TOP + 0.035, e.z);
       obj.rotation.y = -Math.atan2(VERTS[e.b].z - VERTS[e.a].z, VERTS[e.b].x - VERTS[e.a].x);
@@ -1073,12 +935,18 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
   }
 
   // ---------- island size ----------
-  // Stretch the beach, lagoon and foam to the island's shape, move the dice to its edge, and
+  // Shape the beach and sea to the island, move the dice to its edge, and
   // widen the shadows and camera for the bigger islands.
   function fitIsland(g) {
     const rx = (g.extent.x + 0.4) / 4.72;
     const rz = (g.extent.z + 0.72) / 4.72;
-    for (const m of [island, lagoon, foam]) m.scale.set(rx, 1, rz);
+    if (stretch.x !== rx || stretch.z !== rz) {
+      water.geometry.dispose();
+      island.geometry.dispose();
+      water.geometry = seaGeometry(rx, rz, BASE);
+      island.geometry = beachGeometry(rx, rz, BASE);
+    }
+    Object.assign(stretch, { x: rx, z: rz });
     DICE_HOME.forEach((v, i) => DICE_REST[i].set(v.x * rx, v.y, v.z * rz));
     dice.forEach((d, i) => d.position.copy(DICE_REST[i]));
     const next = Math.max(rx, rz);
@@ -1226,6 +1094,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     perf.last = now;
   }
 
+  let frameNo = 0;
   function frame() {
     if (destroyed) return;
     raf = requestAnimationFrame(frame);
@@ -1233,8 +1102,7 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     const now = performance.now();
     checkSpeed(now);
     const t = timer.update(now).getElapsed();
-    normals.offset.set(t * 0.012, t * 0.007);
-    foam.material.opacity = 0.35 + Math.sin(t * 1.3) * 0.15;
+    surf.time.value = t; // waves, foam and the wind in the leaves
     for (const s of smoke) {
       const a = (t * 0.16 + s.ph) % 1;
       s.sp.position.set(s.x + a * 0.14, s.y + a * 0.55, s.z - a * 0.05);
@@ -1264,6 +1132,9 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       return true;
     });
     if (intro && !anims.length) intro = false;
+    // Shadows are most of a frame's work. With nothing moving but the breeze, every third frame
+    // is plenty; while pieces, dice or the bandit move they keep up with every one.
+    if (anims.length || ghost || frameNo++ % 3 === 0) sun.shadow.needsUpdate = true;
     controls.enabled = !intro;
     controls.update();
     renderer.render(scene, camera);
@@ -1307,11 +1178,10 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
     await renderer.init();
     if (destroyed) return;
     pmrem = new THREE.PMREMGenerator(renderer);
-    // three r183 lowered the room by 3.5 (brighter, shifted highlights); keep the room where it was
-    const room = new RoomEnvironment();
-    room.position.y = 0;
-    scene.environment = pmrem.fromScene(room, 0.04).texture;
-    room.dispose();
+    const open = skyScene(SUN_AT);
+    scene.environment = pmrem.fromScene(open, 0.01).texture;
+    open.children[0].geometry.dispose();
+    open.children[0].material.dispose();
     // Every material maps and encodes its own colour as it draws, exactly as the WebGL renderer did,
     // so toneMapped: false (the yellow markers) still works and see-through things blend the same
     // way. The fog goes on last, in screen colours, again as under WebGL. Installed after the
@@ -1365,6 +1235,8 @@ export function createScene(container, { onPick, onHover, onArm } = {}) {
       timer.dispose();
       scene.environment?.dispose();
       sky.dispose();
+      perBoard.forEach((thing) => thing.dispose());
+      surf.dispose();
       pmrem?.dispose();
       renderer?.dispose();
       el.remove();
