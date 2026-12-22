@@ -54,7 +54,19 @@ const tile = `<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg" role
 
 export default {
   id: 'dogfight',
-  version: '3.3', // shown on the home tile; bump it whenever you improve the game
+  version: '3.4', // shown on the home tile; bump it whenever you improve the game
+  news: {
+    id: '3.4',
+    title: 'New in Coastal Dogfight',
+    items: [
+      'All ten aircraft rebuilt: rounder shapes, worn and oily paint, real engines, wheel bays, flaps that move and pilots who look around.',
+      'A real cockpit to sit in: working dials, or screens in the jets. Press C, or tap ••• then Camera.',
+      'Damage you can see: bullet holes, scorched paint, cracked glass and torn wing tips. Land and rearm to clean it all up.',
+      'A more lifelike world: fields, forests, rock, sea, hazy distance, and sunlit clouds that cast shadows.',
+      'Every aircraft has a shadow on the ground, on phones too. Watch yours to judge your height.',
+      'Billowing smoke and fire, and town windows that light up after dark.',
+    ],
+  },
   name: 'Coastal Dogfight',
   tagline: '1940s fighters over a 20 km coastline. Fly together against raiders, or shoot each other down.',
   description:
