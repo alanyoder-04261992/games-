@@ -7,7 +7,16 @@ import { SEAT_NAMES } from './art.js';
 
 export default {
   id: 'hexstead',
-  version: '2.6', // shown on the home tile; bump it whenever you improve the game
+  version: '2.7', // shown on the home tile; bump it whenever you improve the game
+  news: {
+    id: '2.7',
+    title: 'New in Hexstead',
+    items: [
+      'A more realistic island: meadows, woodland floor, cracked clay, rubble and dunes, with a sandy beach and clear water that rolls in on the shore.',
+      'Real-looking trees that sway in the breeze, craggy snow-topped mountains, and homesteads and barns built from painted boards and shingles.',
+      'Playing on an older phone or tablet? Settings has a switch to turn High quality graphics off.',
+    ],
+  },
   sameDevice: 'private', // pass and play: several people on one device (hands are hidden: a cover screen between people)
   name: 'Hexstead',
   tagline: 'Settle a 3D hex island. Harvest, trade, build barns.',
